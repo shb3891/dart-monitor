@@ -1,9 +1,24 @@
 """
-update_holdings.py - 보유내역 자동 업데이트 모듈
-- holdings/ 폴더의 최신 xlsx 파일 자동 인식
-- ISIN 매칭 → 포트폴리오 시트 보유 정보 갱신
-- 신규/사라진 종목 감지 → 텔레봇 알림
-- 보유내역_변동이력 시트에 변동 기록
+update_holdings.py - 보유내역 자동 업데이트 (v3.0)
+─────────────────────────────────────────────────────────────
+- holdings/ 폴더에서 파일명 날짜(YYMMDD)가 가장 최근인 xlsx 사용
+- 종목코드(ISIN) 기준으로 포트폴리오 시트의 취득가·시가평가액·수익률·최근업데이트 갱신
+- 신규 종목은 맨 아래 추가 (발행조건은 다음 main.py 실행 때 채워짐)
+- 보유내역에서 사라진 종목은 '종료종목' 탭에 기록하고 포트폴리오에서 삭제
+- 변동 사항은 '보유내역_변동이력' 탭과 텔레그램으로 알림
+
+v3.0 변경점 (2026-12)
+ 1) [쓰기] 열 단위로 첫 행~끝 행을 통째로 쓰던 방식 → 종목 행의 칸만 정확히 쓴다.
+    예전에는 그 사이에 낀 다른 행(보유내역에 없는 행)의 취득가가 빈칸으로 지워졌고,
+    그 행은 '취득가 0'이라 종료 처리에서도 빠져 시트에 계속 남았다.
+ 2) [종료 처리] 보유내역에 없는 모든 행(취득가 빈칸 포함)을 종료종목으로 옮긴다.
+    단, 보유내역 파일이 비정상적으로 작으면(10종목 미만 또는 현재 시트의 절반 미만) 삭제하지 않는다.
+ 3) [보유 0] 수량·취득가가 0인 줄은 보유하지 않은 것으로 본다.
+ 4) [중복 행] 같은 종목코드 행이 여러 개면 발행조건이 더 많이 채워진 행 하나만 남긴다.
+ 5) [삭제 안전] 행을 지우기 직전에 종목코드를 다시 확인해, 다른 행을 지우는 일이 없게 한다.
+ 6) [이력] 변동이력·종료종목 탭은 맨 위(2행)에 끼워 넣는다 (500행 제한·전체 지우기 없음).
+ 7) [변동 비교] 시트 취득가와 보유내역 취득가를 비교 (예전: 취득가 vs 액면 → 매번 '큰 변동' 오탐).
+─────────────────────────────────────────────────────────────
 """
 
 import os
@@ -14,7 +29,7 @@ import time
 import requests
 import gspread
 import pandas as pd
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from google.oauth2.service_account import Credentials
 
 
@@ -25,18 +40,44 @@ SHEET_ID = os.environ.get('SHEET_ID', '1s73BDNtCPe5mOs9EjBE5npEfcaNtYRyWJxRBUmJI
 TELEGRAM_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '')
 TELEGRAM_CHAT = os.environ.get('TELEGRAM_CHAT_ID', '')
 
-if not os.environ.get('GCP_SERVICE_ACCOUNT_KEY'):
-    raise RuntimeError("GCP_SERVICE_ACCOUNT_KEY 환경변수가 설정되지 않았습니다")
-
-NOW = datetime.utcnow() + timedelta(hours=9)  # KST
+NOW = datetime.now(timezone(timedelta(hours=9))).replace(tzinfo=None)  # KST
 TODAY = NOW.strftime('%Y-%m-%d')
 
-HOLDINGS_DIR = 'holdings'  # xlsx 파일 위치
+HOLDINGS_DIR = 'holdings'
 
-# 시트 이름
 SHEET_PORTFOLIO = 0
 SHEET_HOLDING_HISTORY = '보유내역_변동이력'
-SHEET_CLOSED = '종료종목'  # 상환/매도 완료 종목 요약 보관
+SHEET_CLOSED = '종료종목'
+
+# 종료 처리 안전장치: 보유내역 파일 종목 수가 이보다 작으면 행을 지우지 않는다
+MIN_HOLDINGS_FOR_DELETE = 10
+MIN_HOLDINGS_RATIO = 0.5
+
+# 발행조건 칸(C~W): 중복 행 중 어느 쪽을 남길지 고를 때 채워진 칸 수를 센다
+TERM_COLS = list(range(2, 23))
+
+
+def col_letter(idx0):
+    """0부터 세는 열 번호 → A, B, …, AA"""
+    n = idx0 + 1
+    s = ''
+    while n:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def _cell(row, idx):
+    if row is None or idx is None or len(row) <= idx or row[idx] is None:
+        return ''
+    return str(row[idx]).strip()
+
+
+def _to_float(s):
+    try:
+        return float(str(s).replace(',', '').strip())
+    except Exception:
+        return 0.0
 
 
 # ============================================================
@@ -44,18 +85,14 @@ SHEET_CLOSED = '종료종목'  # 상환/매도 완료 종목 요약 보관
 # ============================================================
 def send_telegram(message: str):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT:
-        print(f"⚠ 텔레그램 설정 없음")
+        print("⚠ 텔레그램 설정 없음")
         return False
     try:
         r = requests.post(
             f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-            json={
-                'chat_id': TELEGRAM_CHAT,
-                'text': message,
-                'parse_mode': 'HTML',
-                'disable_web_page_preview': True,
-            }, timeout=10
-        )
+            json={'chat_id': TELEGRAM_CHAT, 'text': message,
+                  'parse_mode': 'HTML', 'disable_web_page_preview': True},
+            timeout=10)
         return r.status_code == 200
     except Exception as e:
         print(f"⚠ 텔레그램 전송 오류: {e}")
@@ -66,120 +103,98 @@ def send_telegram(message: str):
 # [최신 보유내역 파일 찾기]
 # ============================================================
 def _date_key_from_name(path):
-    """파일명 앞의 YYMMDD 숫자를 날짜 정렬키로 뽑는다.
-    예: 'holdings/261108_보유메자닌.xlsx' → 261108.
-    git 체크아웃은 모든 파일의 수정시각(mtime)을 비슷하게 찍어버려서
-    mtime으로 최신을 고르면 엉뚱한(옛날) 파일이 잡힌다.
-    그래서 파일명에 박힌 날짜로 최신을 판단한다.
-    날짜 패턴이 없으면 -1 (후순위).
-    """
-    base = os.path.basename(path)
-    m = re.match(r'(\d{6})', base)   # 맨 앞 6자리 숫자 YYMMDD
-    if m:
-        return int(m.group(1))
-    return -1
+    """파일명 앞 6자리 YYMMDD를 정렬키로 (git checkout은 수정시각이 다 비슷해서 못 믿음)."""
+    m = re.match(r'(\d{6})', os.path.basename(path))
+    return int(m.group(1)) if m else -1
 
 
 def find_latest_holdings_file():
-    """holdings/ 폴더에서 '파일명 날짜(YYMMDD)'가 가장 큰 xlsx 파일 반환.
-    날짜가 같거나 패턴이 없으면 수정시각을 보조 기준으로 사용.
-    """
     if not os.path.isdir(HOLDINGS_DIR):
-        print(f"⚠ {HOLDINGS_DIR}/ 폴더가 없음. 폴더 생성 후 xlsx 파일 업로드 필요")
+        print(f"⚠ {HOLDINGS_DIR}/ 폴더가 없음")
         return None
-    
-    patterns = [
-        os.path.join(HOLDINGS_DIR, '*.xlsx'),
-        os.path.join(HOLDINGS_DIR, '*.xls'),
-    ]
     files = []
-    for p in patterns:
-        files.extend(glob.glob(p))
-    # 임시/숨김 파일 제외 (엑셀 잠금파일 ~$ 등)
+    for p in ('*.xlsx', '*.xls'):
+        files.extend(glob.glob(os.path.join(HOLDINGS_DIR, p)))
     files = [f for f in files if not os.path.basename(f).startswith('~$')]
-    
     if not files:
         print(f"⚠ {HOLDINGS_DIR}/ 폴더에 xlsx 파일 없음")
         return None
-    
-    # 1순위: 파일명 날짜(YYMMDD) 내림차순, 2순위: 수정시각 내림차순
     files.sort(key=lambda f: (_date_key_from_name(f), os.path.getmtime(f)), reverse=True)
-    latest = files[0]
-
-    print(f"📁 선택된 파일: {latest} (파일명 날짜 기준 최신)")
-    print(f"   후보 파일 {len(files)}개: " +
-          ", ".join(f"{os.path.basename(f)}({_date_key_from_name(f)})" for f in files))
-    return latest
+    print(f"📁 선택된 파일: {files[0]} (파일명 날짜 기준 최신)")
+    print("   후보: " + ", ".join(os.path.basename(f) for f in files))
+    return files[0]
 
 
 # ============================================================
 # [보유내역 xlsx 파싱]
 # ============================================================
 def parse_holdings_xlsx(filepath):
-    """
-    xlsx 파일에서 보유 정보 추출 후 ISIN별 집계
-    
-    Returns:
-        dict: {isin: {name, total_amount, total_acq, total_eval, ...}}
-    """
+    """ISIN별 집계. 수량·취득가가 0 이하인 종목(전량 상환·매도 후 남은 줄)은 제외."""
     print(f"\n📊 파일 파싱 중: {filepath}")
-    
     try:
         df = pd.read_excel(filepath)
     except Exception as e:
         print(f"⚠ 파일 읽기 실패: {e}")
         return {}
-    
-    # 필요한 컬럼 확인
-    required_cols = ['종목코드', '종목명', '수량']
-    optional_cols = ['취득가', '시가평가액', '수익률', '발행일자', '상환일자',
-                     '예탁원종목코드', '발행기관명', '신용등급']
-    
-    missing = [c for c in required_cols if c not in df.columns]
+    missing = [c for c in ['종목코드', '종목명', '수량'] if c not in df.columns]
     if missing:
         print(f"⚠ 필수 컬럼 누락: {missing}")
         return {}
-    
-    # 종목코드(ISIN) 필터링 (KR로 시작)
-    df = df[df['종목코드'].notna()]
-    df = df[df['종목코드'].astype(str).str.startswith('KR')]
-    
+
+    df = df[df['종목코드'].notna()].copy()
+    df['종목코드'] = df['종목코드'].astype(str).str.strip()
+    df = df[df['종목코드'].str.startswith('KR')]
     print(f"  📋 총 {len(df)}행 (ISIN 유효)")
-    
-    # ISIN별 집계 (한 종목 여러 행이면 합산)
-    holdings = {}
+
+    def col_sum(group, col):
+        if col not in group.columns:
+            return 0.0
+        return float(pd.to_numeric(group[col], errors='coerce').fillna(0).sum())
+
+    def first_str(row, col, n=None):
+        v = row.get(col, '')
+        if v is None or (not isinstance(v, str) and pd.isna(v)):
+            return ''
+        s = str(v).strip()
+        return s[:n] if n else s
+
+    holdings, skipped = {}, []
     for isin, group in df.groupby('종목코드'):
-        # 첫 행 기준 메타 정보
         first = group.iloc[0]
-        
-        # 합산 (수량, 취득가, 시가평가액)
-        total_amount = group['수량'].sum() if '수량' in df.columns else 0
-        total_acq = group['취득가'].sum() if '취득가' in df.columns else 0
-        total_eval = group['시가평가액'].sum() if '시가평가액' in df.columns else 0
-        
-        # 수익률은 평균 (또는 가중평균이 더 정확)
-        avg_return = group['수익률'].mean() if '수익률' in df.columns else 0
-        
+        qty = col_sum(group, '수량')
+        acq = col_sum(group, '취득가')
+        ev = col_sum(group, '시가평가액')
+        name = first_str(first, '종목명')
+        if qty <= 0 or ('취득가' in df.columns and acq <= 0):
+            skipped.append(f"{name}({isin})")
+            continue
+        ret = 0.0
+        if '수익률' in group.columns:
+            r = pd.to_numeric(group['수익률'], errors='coerce')
+            w = pd.to_numeric(group['취득가'], errors='coerce') if '취득가' in group.columns else None
+            if w is not None and w.fillna(0).sum() > 0 and r.notna().any():
+                ret = float((r.fillna(0) * w.fillna(0)).sum() / w.fillna(0).sum())
+            elif r.notna().any():
+                ret = float(r.mean())
         holdings[isin] = {
             'isin': isin,
-            'name': str(first.get('종목명', '')).strip(),
-            'amount': int(total_amount) if pd.notna(total_amount) else 0,  # 원 단위
-            'amount_billion': round(total_amount / 100_000_000, 2),  # 억원
-            'acq_price': int(total_acq) if pd.notna(total_acq) else 0,
-            'acq_billion': round(total_acq / 100_000_000, 2),
-            'eval_price': int(total_eval) if pd.notna(total_eval) else 0,
-            'eval_billion': round(total_eval / 100_000_000, 2),
-            'return_pct': round(avg_return, 2) if pd.notna(avg_return) else 0,
-            'issuer': str(first.get('발행기관명', '')).strip(),
-            'rating': str(first.get('신용등급', '')).strip() if pd.notna(first.get('신용등급')) else '',
-            'issue_date': str(first.get('발행일자', '')).strip()[:10] if pd.notna(first.get('발행일자')) else '',
-            'maturity_date': str(first.get('상환일자', '')).strip()[:10] if pd.notna(first.get('상환일자')) else '',
-            'row_count': len(group),  # 몇 개 행에서 왔는지
+            'name': name,
+            'amount': int(qty),
+            'amount_billion': round(qty / 1e8, 2),
+            'acq_price': int(acq),
+            'acq_billion': round(acq / 1e8, 2),
+            'eval_price': int(ev),
+            'eval_billion': round(ev / 1e8, 2),
+            'return_pct': round(ret, 2),
+            'issuer': first_str(first, '발행기관명'),
+            'rating': first_str(first, '신용등급'),
+            'issue_date': first_str(first, '발행일자', 10),
+            'maturity_date': first_str(first, '상환일자', 10),
+            'row_count': len(group),
         }
-    
-    print(f"  ✅ {len(holdings)}개 고유 종목 (ISIN) 집계 완료")
-    print(f"  💰 총 보유금액: {sum(h['amount_billion'] for h in holdings.values()):.0f}억원")
-    
+    if skipped:
+        print(f"  ℹ 수량/취득가 0 → 보유 아님으로 제외: {', '.join(skipped)}")
+    print(f"  ✅ {len(holdings)}개 종목 집계, 총 취득가 {sum(h['acq_billion'] for h in holdings.values()):.0f}억원")
     return holdings
 
 
@@ -187,703 +202,387 @@ def parse_holdings_xlsx(filepath):
 # [포트폴리오 시트 로드 + 컬럼 인덱스 찾기]
 # ============================================================
 def load_portfolio(ws_portfolio):
-    """
-    포트폴리오 시트 로드 + 보유관련 컬럼 위치 자동 탐색
-    
-    Returns:
-        (rows, header_map): 시트 데이터 + 컬럼 매핑
-    """
     all_values = ws_portfolio.get_all_values()
     if not all_values:
-        return [], {}
-    
+        return [], {}, []
     headers = all_values[0]
     header_map = {}
-    
-    # 컬럼 자동 인식 (헤더명 패턴 매칭)
     for i, h in enumerate(headers):
-        h_clean = h.strip()
-        if h_clean in ('종목명', 'A'):
+        h = h.strip()
+        if h == '종목명' and 'name_col' not in header_map:
             header_map['name_col'] = i
-        elif h_clean in ('ISIN', '채권ISIN', '종목코드', '예탁원 종목코드', '예탁원종목코드'):
+        elif h in ('ISIN', '채권ISIN', '종목코드', '예탁원 종목코드', '예탁원종목코드') and 'isin_col' not in header_map:
             header_map['isin_col'] = i
-        elif '보유금액' in h_clean or '보유수량' in h_clean:
+        elif ('보유금액' in h or '보유수량' in h) and 'amount_col' not in header_map:
             header_map['amount_col'] = i
-        elif '취득가' in h_clean:
-            # '취득가(억원)' 포함. (구버전의 "원 not in" 조건 제거 — 그 때문에 못 잡던 버그 수정)
+        elif '취득가' in h and 'acq_col' not in header_map:
             header_map['acq_col'] = i
-        elif '평가액' in h_clean or '시가평가' in h_clean:
+        elif ('평가액' in h or '시가평가' in h) and 'eval_col' not in header_map:
             header_map['eval_col'] = i
-        elif '수익률' in h_clean:
+        elif '수익률' in h and 'return_col' not in header_map:
             header_map['return_col'] = i
-        elif '최근업데이트' in h_clean or '최근 업데이트' in h_clean:
+        elif ('최근업데이트' in h or '최근 업데이트' in h) and 'updated_col' not in header_map:
             header_map['updated_col'] = i
-    
-    # ISIN 컬럼이 없으면 B열로 가정 (기존 main.py 구조)
-    if 'isin_col' not in header_map:
-        header_map['isin_col'] = 1  # B열
-    if 'name_col' not in header_map:
-        header_map['name_col'] = 0  # A열
-    
+    header_map.setdefault('isin_col', 1)
+    header_map.setdefault('name_col', 0)
     rows = all_values[1:]
-    print(f"📋 포트폴리오 시트 로드: {len(rows)}개 종목")
-    print(f"   컬럼 매핑: {header_map}")
-    
+    print(f"📋 포트폴리오 시트 로드: {len(rows)}행 / 컬럼 매핑: {header_map}")
     return rows, header_map, headers
 
 
-# ============================================================
-# [신규 보유 컬럼 확보 (없으면 추가)]
-# ============================================================
 def ensure_holding_columns(ws_portfolio, headers, header_map):
-    """
-    포트폴리오 시트에 보유 관련 컬럼이 없으면 지정된 고정 위치에 추가.
-      - 취득가(억원): AB (이미 존재, idx 27)
-      - 최근업데이트: AA (이미 존재, idx 26)
-      - 시가평가액(억원): AC (idx 28) — 없으면 생성
-      - 수익률(%): AD (idx 29) — 없으면 생성
-    보유금액(amount)은 시트에서 취득가로 대체하므로 별도 생성하지 않음.
-
-    Returns:
-        업데이트된 header_map
-    """
-    from openpyxl.utils import get_column_letter
-
-    # 고정 위치 (0-based 인덱스)
-    AC_IDX = 28  # 시가평가액(억원)
-    AD_IDX = 29  # 수익률(%)
-
-    # 시트 컬럼 수가 부족하면 먼저 확장
-    current_cols = ws_portfolio.col_count
-    needed_cols = AD_IDX + 1  # AD까지 = 30개 컬럼
-    if needed_cols > current_cols:
-        add_cols = needed_cols - current_cols + 2  # 여유 2개
-        print(f"  🔧 시트 컬럼 확장: {current_cols} → {current_cols + add_cols}")
-        ws_portfolio.add_cols(add_cols)
+    """취득가(AB)·최근업데이트(AA)는 기존, 시가평가액(AC)·수익률(AD)이 없으면 만든다."""
+    AB_IDX, AC_IDX, AD_IDX = 27, 28, 29
+    if ws_portfolio.col_count < AD_IDX + 1:
+        ws_portfolio.add_cols(AD_IDX + 1 - ws_portfolio.col_count + 2)
         time.sleep(1.0)
-
     created = []
-
-    # 시가평가액 컬럼이 없으면 AC에 생성
+    if 'acq_col' not in header_map:
+        ws_portfolio.update([['취득가(억원)']], range_name=f'{col_letter(AB_IDX)}1')
+        header_map['acq_col'] = AB_IDX
+        created.append('AB1=취득가(억원)')
     if 'eval_col' not in header_map:
-        letter = get_column_letter(AC_IDX + 1)  # 'AC'
-        ws_portfolio.update([['시가평가액(억원)']], range_name=f'{letter}1')
+        ws_portfolio.update([['시가평가액(억원)']], range_name=f'{col_letter(AC_IDX)}1')
         header_map['eval_col'] = AC_IDX
-        created.append(f'{letter}1=시가평가액(억원)')
-        time.sleep(0.5)
-
-    # 수익률 컬럼이 없으면 AD에 생성
+        created.append('AC1=시가평가액(억원)')
     if 'return_col' not in header_map:
-        letter = get_column_letter(AD_IDX + 1)  # 'AD'
-        ws_portfolio.update([['수익률(%)']], range_name=f'{letter}1')
+        ws_portfolio.update([['수익률(%)']], range_name=f'{col_letter(AD_IDX)}1')
         header_map['return_col'] = AD_IDX
-        created.append(f'{letter}1=수익률(%)')
-        time.sleep(0.5)
-
-    # updated_col(AA)이 헤더 인식에서 안 잡혔으면 AA(26)로 지정
-    if 'updated_col' not in header_map:
-        header_map['updated_col'] = 26  # AA
-
+        created.append('AD1=수익률(%)')
+    header_map.setdefault('updated_col', 26)
     if created:
-        # 새로 만든 헤더 스타일링
-        ac_letter = get_column_letter(AC_IDX + 1)
-        ad_letter = get_column_letter(AD_IDX + 1)
-        try:
-            ws_portfolio.format(f'{ac_letter}1:{ad_letter}1', {
-                'textFormat': {'bold': True, 'foregroundColor': {'red': 1, 'green': 1, 'blue': 1}},
-                'backgroundColor': {'red': 0.4, 'green': 0.5, 'blue': 0.3},
-                'horizontalAlignment': 'CENTER',
-            })
-            time.sleep(0.5)
-        except Exception:
-            pass
         print(f"  🆕 컬럼 생성: {created}")
-    else:
-        print("  ✅ 시가평가액·수익률 컬럼 이미 존재")
-
-    print(f"   최종 컬럼 매핑: acq={header_map.get('acq_col')}, "
-          f"eval={header_map.get('eval_col')}, return={header_map.get('return_col')}, "
-          f"updated={header_map.get('updated_col')}")
-
     return header_map
 
 
 # ============================================================
 # [기존 vs 새 보유 비교]
 # ============================================================
-def _core_name(name):
-    """종목명에서 회차·종류·괄호설명을 떼어내 핵심 이름만 추출.
-    예: '코미팜16CB(콜 44.56%)' → '코미팜'
-        '에스씨엘사이언스3CB(콜46.15%)' → '에스씨엘사이언스'
-        '만호제강1EB' → '만호제강'
-    """
-    if not name:
-        return ''
-    s = str(name).strip()
-    # 괄호 이후 제거
-    s = re.sub(r'\(.*$', '', s)
-    # 끝의 "숫자+CB/EB/BW..." 패턴 제거 (회차+종류)
-    s = re.sub(r'\d+\s*(CB|EB|BW|BWR|신종)?\s*$', '', s, flags=re.IGNORECASE)
-    return s.strip()
+def _filled_terms(row):
+    return sum(1 for i in TERM_COLS if _cell(row, i) not in ('', '-'))
 
 
 def compare_holdings(portfolio_rows, header_map, new_holdings):
     """
-    포트폴리오 시트의 기존 보유 vs 새 보유내역 비교
-    
-    Returns:
-        {
-            'matched': [(row_idx, isin, old_amount, new_data), ...],
-            'new_isins': [isin, ...],     # 보유내역에만 있음 (신규)
-            'gone_isins': [isin, ...],     # 포트폴리오에만 있음 (매도/상환?)
-        }
+    반환 dict:
+      matched  : 보유내역과 같은 ISIN 행 [{row_idx, isin, name, old_acq, new}]
+      renamed  : 끝자리만 바뀐 ISIN(콜 부분행사 등) [{row_idx, old_isin, new_isin, name, old_acq, new}]
+      new_isins: 보유내역에만 있는 ISIN
+      gone     : 보유내역에 없는 행(취득가 빈칸 포함) [{row_idx, isin, name, old_acq}]
+      dups     : 같은 ISIN의 남는 중복 행 [{row_idx, isin, name, old_acq}]
     """
     isin_col = header_map.get('isin_col', 1)
-    amount_col = header_map.get('amount_col')
+    name_col = header_map.get('name_col', 0)
     acq_col = header_map.get('acq_col')
-    # 보유금액 컬럼이 없으면(현재 시트 구조) 취득가를 기존 보유 판단 기준으로 사용
-    ref_col = amount_col if amount_col is not None else acq_col
-    
-    # 포트폴리오의 ISIN 집합
-    portfolio_isins = {}
+
+    by_isin = {}
     for i, row in enumerate(portfolio_rows):
-        if len(row) > isin_col and row[isin_col].strip().startswith('KR'):
-            isin = row[isin_col].strip()
-            old_amount = 0
-            if ref_col is not None and len(row) > ref_col:
-                try:
-                    old_amount = float(row[ref_col].replace(',', '')) if row[ref_col].strip() else 0
-                except:
-                    old_amount = 0
-            portfolio_isins[isin] = {
-                'row_idx': i + 2,  # 시트의 실제 행 번호 (1-indexed + 헤더)
-                'name': row[header_map.get('name_col', 0)] if len(row) > header_map.get('name_col', 0) else '',
-                'old_amount': old_amount,
-            }
-    
-    matched = []
-    new_isins = []
-    gone_isins = []
-    
-    # 신규/매칭
-    for isin, new_data in new_holdings.items():
-        if isin in portfolio_isins:
-            matched.append({
-                'row_idx': portfolio_isins[isin]['row_idx'],
-                'isin': isin,
-                'name': portfolio_isins[isin]['name'],
-                'old_amount': portfolio_isins[isin]['old_amount'],
-                'new': new_data,
-            })
+        isin = _cell(row, isin_col)
+        if not isin.startswith('KR'):
+            continue
+        by_isin.setdefault(isin, []).append({
+            'row_idx': i + 2, 'isin': isin, 'name': _cell(row, name_col),
+            'old_acq': _to_float(_cell(row, acq_col)) if acq_col is not None else 0.0,
+            'filled': _filled_terms(row),
+        })
+
+    keep, dups = {}, []
+    for isin, entries in by_isin.items():
+        # 발행조건이 가장 많이 채워진 행을 남기고(동률이면 위쪽 행), 나머지는 중복으로 정리
+        best = max(entries, key=lambda e: (e['filled'], -e['row_idx']))
+        keep[isin] = best
+        for e in entries:
+            if e is not best:
+                dups.append(e)
+
+    matched, new_isins, gone = [], [], []
+    for isin, new in new_holdings.items():
+        if isin in keep:
+            k = keep[isin]
+            matched.append({'row_idx': k['row_idx'], 'isin': isin, 'name': k['name'],
+                            'old_acq': k['old_acq'], 'new': new})
         else:
             new_isins.append(isin)
-    
-    # 사라진 종목 (포트폴리오에는 있는데 보유내역에 없음)
-    # 단, 기존에 amount > 0 였던 경우만 (이미 0이면 알 필요 없음)
-    for isin, p_data in portfolio_isins.items():
-        if isin not in new_holdings and p_data['old_amount'] > 0:
-            gone_isins.append({
-                'isin': isin,
-                'name': p_data['name'],
-                'row_idx': p_data['row_idx'],
-                'old_amount': p_data['old_amount'],
-            })
+    for isin, k in keep.items():
+        if isin not in new_holdings:
+            gone.append(dict(k))
 
-    # ── ISIN 변경 감지 ──────────────────────────────────────
-    # 콜옵션 부분행사 등으로 증권사가 ISIN 끝자리만 바꾸는 경우가 있다
-    #   (예: KR6041961F82 → KR6041961F8Z).
-    # 이때 옛 ISIN은 gone(사라짐), 새 ISIN은 new(신규)로 잘못 잡히는데,
-    # 사실은 '같은 종목의 ISIN 변경'이므로 종료/신규가 아니라 '변경'으로 처리한다.
-    # 판정: 앞 11자리(KR+9자리 중 끝1자리 제외)가 같고 + 종목명 핵심이 같으면 동일종목.
-    renamed = []
-    still_gone = []
-    new_isins_set = set(new_isins)
-    for gone in gone_isins:
-        g_stem = gone['isin'][:11]
-        # 같은 앞 11자리(KR+식별9자리 중 끝1자리 제외)를 가진 신규 ISIN 찾기.
-        # 한국 ISIN 앞 11자리는 발행사+종목 식별이라, 이게 같으면 사실상 같은 채권의 변형.
-        # (콜 부분행사로 끝자리만 바뀌는 케이스. 종목명이 영문약자↔한글로 달라질 수 있어
-        #  종목명 일치는 요구하지 않고, 대신 로그에 old→new를 남겨 사람이 확인하게 한다.)
-        cand = None
-        for n_isin in new_isins_set:
-            if n_isin[:11] == g_stem and n_isin != gone['isin']:
-                cand = n_isin
-                break
+    # ISIN 끝자리 변경(앞 11자리 동일) = 같은 채권 → 종료/신규가 아니라 '변경'
+    renamed, still_gone = [], []
+    new_set = set(new_isins)
+    for g in gone:
+        cand = next((n for n in sorted(new_set) if n[:11] == g['isin'][:11]), None)
         if cand:
-            renamed.append({
-                'old_isin': gone['isin'],
-                'new_isin': cand,
-                'row_idx': gone['row_idx'],
-                'name': gone['name'],
-                'new': new_holdings[cand],
-            })
+            new_set.discard(cand)
+            renamed.append({'row_idx': g['row_idx'], 'old_isin': g['isin'], 'new_isin': cand,
+                            'name': g['name'], 'old_acq': g['old_acq'], 'new': new_holdings[cand]})
         else:
-            still_gone.append(gone)
+            still_gone.append(g)
+    renamed_new = {r['new_isin'] for r in renamed}
+    new_isins = [n for n in new_isins if n not in renamed_new]
 
-    # renamed로 분류된 새 ISIN은 신규 목록에서 제외
-    if renamed:
-        renamed_new = {r['new_isin'] for r in renamed}
-        new_isins = [n for n in new_isins if n not in renamed_new]
-        gone_isins = still_gone
+    print("\n📊 비교 결과:")
+    print(f"  ✅ 매칭 {len(matched)} / 🔁 ISIN 변경 {len(renamed)} / 🆕 신규 {len(new_isins)} / "
+          f"⚠️ 사라짐 {len(still_gone)} / 중복 행 {len(dups)}")
+    for r in renamed:
+        print(f"     🔁 {r['name']}: {r['old_isin']} → {r['new_isin']}")
+    for g in still_gone:
+        print(f"     ⚠️ {g['name']} ({g['isin']}) 행 {g['row_idx']} 취득가 {g['old_acq'] or '빈칸'}")
+    for d in dups:
+        print(f"     ♊ 중복 {d['name']} ({d['isin']}) 행 {d['row_idx']}")
+    return {'matched': matched, 'renamed': renamed, 'new_isins': new_isins,
+            'gone': still_gone, 'dups': dups}
 
-    print(f"\n📊 비교 결과:")
-    print(f"  ✅ 매칭: {len(matched)}개")
-    print(f"  🆕 신규: {len(new_isins)}개")
-    print(f"  🔁 ISIN 변경: {len(renamed)}개")
-    print(f"  ⚠️ 사라짐: {len(gone_isins)}개")
-    if renamed:
-        for r in renamed:
-            print(f"     🔁 {r['name']}: {r['old_isin']} → {r['new_isin']}")
 
-    return {
-        'matched': matched,
-        'new_isins': new_isins,
-        'gone_isins': gone_isins,
-        'renamed': renamed,
-    }
+def deletion_allowed(new_holdings, portfolio_count):
+    """보유내역 파일이 잘렸거나 다른 파일이면 대량 삭제 사고가 나므로 막는다."""
+    n = len(new_holdings)
+    if n < MIN_HOLDINGS_FOR_DELETE:
+        return False, f"보유내역 종목 수 {n}개 < {MIN_HOLDINGS_FOR_DELETE}개"
+    if portfolio_count and n < portfolio_count * MIN_HOLDINGS_RATIO:
+        return False, f"보유내역 종목 수 {n}개가 시트 종목 {portfolio_count}개의 절반 미만"
+    return True, ''
 
 
 # ============================================================
-# [포트폴리오 시트 업데이트]
+# [포트폴리오 시트 쓰기]
 # ============================================================
-def update_portfolio_sheet(ws_portfolio, header_map, matched, new_holdings):
-    """
-    매칭된 종목의 보유 정보 업데이트
-    """
-    print(f"\n📝 포트폴리오 시트 업데이트 중 ({len(matched)}개 종목)...")
-    
-    amount_col = header_map.get('amount_col')
-    acq_col = header_map.get('acq_col')
-    eval_col = header_map.get('eval_col')
-    return_col = header_map.get('return_col')
-    updated_col = header_map.get('updated_col')
-    
-    from openpyxl.utils import get_column_letter
-    
-    # 컬럼별로 일괄 업데이트 (효율적)
-    updates_by_col = {}
-    
+def _holding_cells(header_map, row_idx, new):
+    data = []
+    for key, val in [('amount_col', new['amount_billion']), ('acq_col', new['acq_billion']),
+                     ('eval_col', new['eval_billion']), ('return_col', new['return_pct']),
+                     ('updated_col', TODAY)]:
+        c = header_map.get(key)
+        if c is not None:
+            data.append({'range': f'{col_letter(c)}{row_idx}', 'values': [[val]]})
+    return data
+
+
+def write_matched_and_renamed(ws_portfolio, header_map, matched, renamed):
+    """매칭·ISIN변경 종목의 칸만 정확히 쓴다 (다른 행은 건드리지 않음)."""
+    data = []
     for m in matched:
-        row_idx = m['row_idx']
-        new = m['new']
-        
-        if amount_col is not None:
-            updates_by_col.setdefault(amount_col, []).append((row_idx, new['amount_billion']))
-        if acq_col is not None:
-            updates_by_col.setdefault(acq_col, []).append((row_idx, new['acq_billion']))
-        if eval_col is not None:
-            updates_by_col.setdefault(eval_col, []).append((row_idx, new['eval_billion']))
-        if return_col is not None:
-            updates_by_col.setdefault(return_col, []).append((row_idx, new['return_pct']))
-        if updated_col is not None:
-            updates_by_col.setdefault(updated_col, []).append((row_idx, TODAY))
-    
-    # 컬럼별로 batch update
-    for col_idx, cells in updates_by_col.items():
-        col_letter = get_column_letter(col_idx + 1)
-        # 정렬 후 연속된 범위로 묶기
-        cells.sort(key=lambda x: x[0])
-        
-        # 한 번에 update (range를 사용)
-        if not cells:
-            continue
-        
-        # 행 번호 범위
-        min_row = cells[0][0]
-        max_row = cells[-1][0]
-        
-        # 값 배열 (빈 행은 빈 문자열)
-        cell_dict = {r: v for r, v in cells}
-        values = []
-        for r in range(min_row, max_row + 1):
-            values.append([cell_dict.get(r, '')])
-        
-        range_str = f'{col_letter}{min_row}:{col_letter}{max_row}'
+        data += _holding_cells(header_map, m['row_idx'], m['new'])
+    isin_col = header_map.get('isin_col', 1)
+    for r in renamed:
+        data.append({'range': f'{col_letter(isin_col)}{r["row_idx"]}', 'values': [[r['new_isin']]]})
+        data += _holding_cells(header_map, r['row_idx'], r['new'])
+    for i in range(0, len(data), 300):
+        ws_portfolio.batch_update(data[i:i + 300])
+        time.sleep(1.0)
+    print(f"\n📝 보유정보 갱신: 매칭 {len(matched)}개, ISIN 변경 {len(renamed)}개 ({len(data)}칸)")
+
+
+def _ensure_sheet(sh, title, headers, color):
+    try:
+        return sh.worksheet(title)
+    except gspread.exceptions.WorksheetNotFound:
+        ws = sh.add_worksheet(title=title, rows=1000, cols=len(headers))
+        ws.update([headers], range_name=f'A1:{col_letter(len(headers) - 1)}1')
         try:
-            ws_portfolio.update(values, range_name=range_str)
+            ws.format(f'A1:{col_letter(len(headers) - 1)}1', {
+                'textFormat': {'bold': True, 'foregroundColor': {'red': 1, 'green': 1, 'blue': 1}},
+                'backgroundColor': color, 'horizontalAlignment': 'CENTER'})
+        except Exception:
+            pass
+        time.sleep(1.0)
+        print(f"  ✅ '{title}' 시트 새로 생성")
+        return ws
+
+
+def _insert_top(ws, rows):
+    """2행에 끼워 넣기 (최신이 위로). 기존 기록은 지우지 않는다."""
+    if rows:
+        ws.insert_rows(rows, row=2, value_input_option='RAW')
+        time.sleep(1.0)
+
+
+def remove_rows(sh, ws_portfolio, header_map, gone, dups):
+    """종료(보유내역에 없음)·중복 행: 종료종목 탭 기록 → 포트폴리오에서 삭제 (아래 행부터)."""
+    targets = [dict(g, reason='매도/상환') for g in gone] + [dict(d, reason='중복 행 정리') for d in dups]
+    if not targets:
+        return []
+    print(f"\n🗑 행 정리 {len(targets)}개 (종료 {len(gone)}, 중복 {len(dups)})...")
+    try:
+        ws_closed = _ensure_sheet(sh, SHEET_CLOSED, ['종료일', '종목명', 'ISIN', '취득가(억원)', '비고'],
+                                  {'red': 0.5, 'green': 0.3, 'blue': 0.3})
+        _insert_top(ws_closed, [[TODAY, t['name'], t['isin'], t['old_acq'] or '', t['reason']]
+                                for t in targets])
+        print(f"  📁 종료종목 탭에 {len(targets)}건 기록")
+    except Exception as e:
+        print(f"  ⚠ 종료종목 탭 기록 실패 → 안전을 위해 삭제하지 않음: {e}")
+        return []
+
+    # 삭제 직전 종목코드 열을 다시 읽어 행 번호를 확인 (그 사이 행이 바뀌었을 수 있음)
+    isin_col = header_map.get('isin_col', 1)
+    col_vals = ws_portfolio.col_values(isin_col + 1)
+    deleted = []
+    for t in sorted(targets, key=lambda x: x['row_idx'], reverse=True):
+        rn = t['row_idx']
+        if rn - 1 >= len(col_vals) or col_vals[rn - 1].strip() != t['isin']:
+            print(f"  ⚠ 행 {rn}의 종목코드가 {t['isin']}가 아님 → 삭제 건너뜀")
+            continue
+        try:
+            ws_portfolio.delete_rows(rn)
+            del col_vals[rn - 1]
+            deleted.append(t)
+            print(f"  🗑 {t['reason']}: {t['name']} ({t['isin']}) — 행 {rn}")
             time.sleep(0.5)
         except Exception as e:
-            print(f"  ⚠ 컬럼 {col_letter} 업데이트 실패: {e}")
-    
-    print(f"  ✅ {len(matched)}개 종목 업데이트 완료")
+            print(f"  ⚠ {t['name']} 행 삭제 실패: {e}")
+    print(f"  ✅ {len(deleted)}개 행 정리 완료")
+    return deleted
 
 
 def add_new_isins_to_portfolio(ws_portfolio, header_map, new_isins, new_holdings):
-    """
-    신규 ISIN을 포트폴리오 시트에 추가
-    """
     if not new_isins:
         return
-    
     print(f"\n🆕 신규 종목 {len(new_isins)}개 추가 중...")
-    
-    # 현재 데이터 끝 행
     all_values = ws_portfolio.get_all_values()
     next_row = len(all_values) + 1
-    
-    # 헤더 컬럼 수
-    headers = all_values[0] if all_values else []
-    total_cols = len(headers)
-    
-    isin_col = header_map.get('isin_col', 1)
-    name_col = header_map.get('name_col', 0)
-    amount_col = header_map.get('amount_col')
-    acq_col = header_map.get('acq_col')
-    eval_col = header_map.get('eval_col')
-    return_col = header_map.get('return_col')
-    updated_col = header_map.get('updated_col')
-    
-    rows_to_add = []
+    total_cols = max(len(all_values[0]) if all_values else 0,
+                     max(v for v in header_map.values()) + 1)
+    rows = []
     for isin in new_isins:
         new = new_holdings[isin]
         row = [''] * total_cols
-        
-        if name_col < total_cols:
-            row[name_col] = new['name']
-        if isin_col < total_cols:
-            row[isin_col] = isin
-        if amount_col is not None and amount_col < total_cols:
-            row[amount_col] = new['amount_billion']
-        if acq_col is not None and acq_col < total_cols:
-            row[acq_col] = new['acq_billion']
-        if eval_col is not None and eval_col < total_cols:
-            row[eval_col] = new['eval_billion']
-        if return_col is not None and return_col < total_cols:
-            row[return_col] = new['return_pct']
-        if updated_col is not None and updated_col < total_cols:
-            row[updated_col] = TODAY
-        
-        rows_to_add.append(row)
-    
-    if rows_to_add:
-        from openpyxl.utils import get_column_letter
-        last_col_letter = get_column_letter(total_cols)
-        range_str = f'A{next_row}:{last_col_letter}{next_row + len(rows_to_add) - 1}'
-        
-        try:
-            ws_portfolio.update(rows_to_add, range_name=range_str)
-            time.sleep(1.0)
-            
-            # 노란색 강조 (신규 표시)
-            ws_portfolio.format(range_str, {
-                'backgroundColor': {'red': 1, 'green': 0.95, 'blue': 0.8}
-            })
-            time.sleep(0.5)
-            print(f"  ✅ {len(rows_to_add)}개 추가 완료 (노란색 표시)")
-        except Exception as e:
-            print(f"  ⚠ 추가 실패: {e}")
-
-
-def update_renamed_isins(ws_portfolio, header_map, renamed):
-    """ISIN이 변경된 종목: 기존 행의 ISIN을 새 값으로 바꾸고 보유정보 갱신.
-    종료/신규로 처리하지 않으므로 발행조건(풋콜 일정 등)이 그대로 보존된다.
-    """
-    if not renamed:
-        return
-
-    print(f"\n🔁 ISIN 변경 종목 {len(renamed)}개 갱신 중...")
-
-    from openpyxl.utils import get_column_letter
-    isin_col = header_map.get('isin_col', 1)
-    acq_col = header_map.get('acq_col')
-    eval_col = header_map.get('eval_col')
-    return_col = header_map.get('return_col')
-    updated_col = header_map.get('updated_col')
-
-    for r in renamed:
-        row_idx = r['row_idx']
-        new = r['new']
-        # ISIN 갱신
-        try:
-            col_letter = get_column_letter(isin_col + 1)
-            ws_portfolio.update([[r['new_isin']]], range_name=f'{col_letter}{row_idx}')
-            time.sleep(0.3)
-        except Exception as e:
-            print(f"  ⚠ {r['name']} ISIN 갱신 실패: {e}")
-            continue
-        # 보유정보 갱신 (취득가/평가액/수익률/업데이트일)
-        for col, key in [(acq_col, 'acq_billion'), (eval_col, 'eval_billion'),
-                         (return_col, 'return_pct')]:
-            if col is not None:
-                try:
-                    cl = get_column_letter(col + 1)
-                    ws_portfolio.update([[new.get(key, '')]], range_name=f'{cl}{row_idx}')
-                    time.sleep(0.3)
-                except Exception:
-                    pass
-        if updated_col is not None:
-            try:
-                cl = get_column_letter(updated_col + 1)
-                ws_portfolio.update([[TODAY]], range_name=f'{cl}{row_idx}')
-                time.sleep(0.3)
-            except Exception:
-                pass
-        print(f"  🔁 {r['name']}: {r['old_isin']} → {r['new_isin']} (행 {row_idx} 갱신)")
-
-    print(f"  ✅ {len(renamed)}개 ISIN 변경 처리 완료")
-
-
-def _ensure_closed_sheet(sh):
-    """종료종목 탭이 없으면 생성하고 헤더를 세팅. worksheet 객체 반환."""
+        row[header_map.get('name_col', 0)] = new['name']
+        row[header_map.get('isin_col', 1)] = isin
+        for key, val in [('amount_col', new['amount_billion']), ('acq_col', new['acq_billion']),
+                         ('eval_col', new['eval_billion']), ('return_col', new['return_pct']),
+                         ('updated_col', TODAY)]:
+            c = header_map.get(key)
+            if c is not None:
+                row[c] = val
+        rows.append(row)
+    if ws_portfolio.row_count < next_row + len(rows):
+        ws_portfolio.add_rows(next_row + len(rows) - ws_portfolio.row_count + 20)
+    rng = f'A{next_row}:{col_letter(total_cols - 1)}{next_row + len(rows) - 1}'
+    ws_portfolio.update(rows, range_name=rng)
+    time.sleep(1.0)
     try:
-        ws = sh.worksheet(SHEET_CLOSED)
-    except gspread.exceptions.WorksheetNotFound:
-        ws = sh.add_worksheet(title=SHEET_CLOSED, rows=500, cols=5)
-        headers = ['종료일', '종목명', 'ISIN', '취득가(억원)', '비고']
-        ws.update([headers], range_name='A1:E1')
-        ws.format('A1:E1', {
-            'textFormat': {'bold': True, 'foregroundColor': {'red': 1, 'green': 1, 'blue': 1}},
-            'backgroundColor': {'red': 0.5, 'green': 0.3, 'blue': 0.3},
-            'horizontalAlignment': 'CENTER',
-        })
-        time.sleep(1.0)
-        print(f"  ✅ '{SHEET_CLOSED}' 시트 새로 생성")
-    return ws
-
-
-def mark_gone_isins(sh, ws_portfolio, header_map, gone_isins):
-    """
-    사라진 종목(매도/상환) 처리:
-      1) '종료종목' 탭에 요약(종료일·종목명·ISIN·취득가) 한 줄씩 기록 (신규가 위로 쌓임)
-      2) 포트폴리오 탭에서 해당 행 삭제
-    ⚠️ 여러 행 삭제 시 행 번호가 밀리므로 반드시 아래쪽(큰 row_idx)부터 삭제.
-    """
-    if not gone_isins:
-        return
-
-    print(f"\n⚠️ 종료 종목 {len(gone_isins)}개 처리 중 (종료탭 이관 + 포트폴리오 삭제)...")
-
-    # --- 1) 종료종목 탭에 요약 기록 ---
-    try:
-        ws_closed = _ensure_closed_sheet(sh)
-        new_rows = []
-        for gone in gone_isins:
-            acq = gone.get('old_amount', '')
-            acq_str = acq if acq else ''
-            new_rows.append([TODAY, gone['name'], gone['isin'], acq_str, '매도/상환'])
-        # 기존 데이터 위에 새 기록을 쌓기 (최신이 위로)
-        existing = ws_closed.get_all_values()
-        existing_data = existing[1:] if len(existing) > 1 else []
-        all_rows = new_rows + existing_data
-        ws_closed.batch_clear(['A2:E500'])
-        time.sleep(0.5)
-        if all_rows:
-            ws_closed.update(all_rows, range_name=f'A2:E{len(all_rows)+1}')
-            time.sleep(1.0)
-        print(f"  📁 종료종목 탭에 {len(new_rows)}건 기록")
-    except Exception as e:
-        print(f"  ⚠ 종료종목 탭 기록 실패(삭제는 계속 진행): {e}")
-
-    # --- 2) 포트폴리오에서 행 삭제 (아래→위) ---
-    to_delete = sorted(gone_isins, key=lambda g: g['row_idx'], reverse=True)
-    deleted = 0
-    for gone in to_delete:
-        row_idx = gone['row_idx']
-        try:
-            ws_portfolio.delete_rows(row_idx)
-            deleted += 1
-            print(f"  🗑 포트폴리오에서 삭제: {gone['name']} ({gone['isin']}) — 행 {row_idx}")
-            time.sleep(0.5)
-        except Exception as e:
-            print(f"  ⚠ {gone['name']} 행 삭제 실패: {e}")
-
-    print(f"  ✅ {deleted}개 종목 종료 처리 완료")
+        ws_portfolio.format(f'A{next_row}:B{next_row + len(rows) - 1}',
+                            {'backgroundColor': {'red': 1, 'green': 0.95, 'blue': 0.8}})
+    except Exception:
+        pass
+    print(f"  ✅ {len(rows)}개 추가 (A·B열 노란색 = 신규, 발행조건은 다음 시트 갱신 때 채워짐)")
 
 
 # ============================================================
 # [변동 이력 기록]
 # ============================================================
-def record_change_history(sh, matched, new_isins, gone_isins, new_holdings):
-    """
-    보유내역_변동이력 시트에 변동 사항 기록
-    """
-    try:
-        ws = sh.worksheet(SHEET_HOLDING_HISTORY)
-    except gspread.exceptions.WorksheetNotFound:
-        ws = sh.add_worksheet(title=SHEET_HOLDING_HISTORY, rows=500, cols=7)
-        headers = ['기록일자', '종목명', 'ISIN', '변동유형', '이전 금액(억)', '현재 금액(억)', '차이(억)']
-        ws.update([headers], range_name='A1:G1')
-        ws.format('A1:G1', {
-            'textFormat': {'bold': True, 'foregroundColor': {'red': 1, 'green': 1, 'blue': 1}},
-            'backgroundColor': {'red': 0.4, 'green': 0.3, 'blue': 0.5},
-            'horizontalAlignment': 'CENTER',
-        })
-        time.sleep(1.0)
-        print(f"  ✅ '{SHEET_HOLDING_HISTORY}' 시트 새로 생성")
-    
-    # 새 행들 작성
+def big_changes(matched):
+    out = []
+    for m in matched:
+        old, new_amt = m['old_acq'], m['new']['acq_billion']
+        if old <= 0:
+            continue
+        diff = round(new_amt - old, 2)
+        if abs(diff) >= 1 and abs(diff) / old >= 0.10:
+            out.append((m, diff))
+    return out
+
+
+def record_change_history(sh, matched, new_isins, gone_deleted, new_holdings):
+    ws = _ensure_sheet(sh, SHEET_HOLDING_HISTORY,
+                       ['기록일자', '종목명', 'ISIN', '변동유형', '이전 취득가(억)', '현재 취득가(억)', '차이(억)'],
+                       {'red': 0.4, 'green': 0.3, 'blue': 0.5})
     rows = []
-    
-    # 신규
     for isin in new_isins:
         new = new_holdings[isin]
-        rows.append([TODAY, new['name'], isin, '🆕 신규', 0, new['amount_billion'], 
-                     new['amount_billion']])
-    
-    # 사라진 종목
-    for gone in gone_isins:
-        rows.append([TODAY, gone['name'], gone['isin'], '⚠️ 매도/상환', 
-                     gone['old_amount'], 0, -gone['old_amount']])
-    
-    # 매칭 - 큰 변동 (10% 이상)만 기록
-    for m in matched:
-        old = m['old_amount']
-        new_amt = m['new']['amount_billion']
-        if old == 0 and new_amt == 0:
+        rows.append([TODAY, new['name'], isin, '🆕 신규', 0, new['acq_billion'], new['acq_billion']])
+    for g in gone_deleted:
+        if g.get('reason') == '중복 행 정리':
             continue
-        # 변동률 계산
-        if old > 0:
-            change_pct = abs((new_amt - old) / old) * 100
-            if change_pct < 10:  # 10% 미만은 기록 안 함
-                continue
-        diff = round(new_amt - old, 2)
-        if abs(diff) < 1:  # 1억 미만 변동은 기록 안 함
-            continue
-        change_type = '📈 증가' if diff > 0 else '📉 감소'
-        rows.append([TODAY, m['name'], m['isin'], change_type, old, new_amt, diff])
-    
+        rows.append([TODAY, g['name'], g['isin'], '⚠️ 매도/상환', g['old_acq'], 0, -g['old_acq']])
+    for m, diff in big_changes(matched):
+        rows.append([TODAY, m['name'], m['isin'], '📈 증가' if diff > 0 else '📉 감소',
+                     m['old_acq'], m['new']['acq_billion'], diff])
     if not rows:
         print("  ℹ 기록할 변동 없음")
         return
-    
-    # 기존 데이터 + 신규 (역순으로 위에 쌓이게)
-    existing = ws.get_all_values()
-    existing_data = existing[1:] if len(existing) > 1 else []
-    
-    all_rows = rows + existing_data  # 신규가 위로
-    
-    # 업데이트
-    ws.batch_clear([f'A2:G500'])
-    time.sleep(0.5)
-    if all_rows:
-        ws.update(all_rows, range_name=f'A2:G{len(all_rows)+1}')
-        time.sleep(1.0)
-    print(f"  ✅ 변동이력 {len(rows)}건 신규 기록 (총 {len(all_rows)}건)")
+    _insert_top(ws, rows)
+    print(f"  ✅ 변동이력 {len(rows)}건 기록")
 
 
 # ============================================================
 # [텔레그램 알림]
 # ============================================================
-def send_alerts(matched, new_isins, gone_isins, new_holdings):
-    """변동 사항을 텔레봇 알림으로 전송"""
-    
-    # 1. 신규 종목 알림 (개별)
+def send_alerts(matched, renamed, new_isins, gone_deleted, new_holdings, blocked_reason=''):
     for isin in new_isins:
         new = new_holdings[isin]
-        msg = (
+        send_telegram(
             f"🆕 <b>신규 보유 종목 추가</b>\n\n"
-            f"🔹 <b>{new['name']}</b>\n"
-            f"🆔 <code>{isin}</code>\n"
-            f"💰 보유: <b>{new['amount_billion']}억원</b>\n"
-            f"💵 취득가: {new['acq_billion']}억원\n"
-            f"📊 평가액: {new['eval_billion']}억원\n"
-            f"📈 수익률: {new['return_pct']}%\n"
-            + (f"🏢 발행사: {new['issuer']}\n" if new['issuer'] else '')
+            f"🔹 <b>{new['name']}</b>\n🆔 <code>{isin}</code>\n"
+            f"💵 취득가: {new['acq_billion']}억원 / 평가액: {new['eval_billion']}억원 ({new['return_pct']}%)\n"
             + (f"📅 발행: {new['issue_date']} ~ {new['maturity_date']}\n" if new['issue_date'] else '')
-            + f"\n⚠️ 포트폴리오 시트에 자동 추가됨"
-        )
-        send_telegram(msg)
+            + "\n포트폴리오 시트에 추가됨 (발행조건은 다음 갱신 때 자동 입력)")
         time.sleep(0.5)
-    
-    # 2. 사라진 종목 알림 (개별)
-    for gone in gone_isins:
-        msg = (
-            f"⚠️ <b>보유 종목 사라짐</b>\n\n"
-            f"🔹 <b>{gone['name']}</b>\n"
-            f"🆔 <code>{gone['isin']}</code>\n"
-            f"💰 이전 보유: {gone['old_amount']}억원\n"
-            f"💰 현재 보유: 0억원\n\n"
-            f"❓ 매도 또는 상환 여부 확인 필요"
-        )
-        send_telegram(msg)
+    gone_only = [g for g in gone_deleted if g.get('reason') != '중복 행 정리']
+    if gone_only:
+        lines = '\n'.join(f"• {g['name']} <code>{g['isin']}</code>"
+                          + (f" (취득가 {g['old_acq']}억)" if g['old_acq'] else '') for g in gone_only[:30])
+        send_telegram(f"⚠️ <b>보유내역에서 빠진 종목 {len(gone_only)}개</b> → 종료종목 탭으로 이동\n\n{lines}")
         time.sleep(0.5)
-    
-    # 3. 처리 완료 요약
-    total = len(matched) + len(new_isins)
-    total_amount = sum(new_holdings[isin]['amount_billion'] for isin in new_holdings)
-    
-    # 큰 변동 카운트
-    big_changes = []
-    for m in matched:
-        old = m['old_amount']
-        new_amt = m['new']['amount_billion']
-        if old > 0:
-            change_pct = abs((new_amt - old) / old) * 100
-            if change_pct >= 10:
-                big_changes.append(m)
-    
-    summary = (
-        f"📊 <b>보유내역 업데이트 완료</b>\n\n"
-        f"📅 기준일: {TODAY}\n"
-        f"📌 총 보유: <b>{total}개 종목 / {total_amount:.0f}억원</b>\n\n"
-        f"✅ 매칭: {len(matched)}개\n"
-        f"🆕 신규: {len(new_isins)}개\n"
-        f"⚠️ 매도/상환: {len(gone_isins)}개\n"
-        f"📈📉 큰 변동(±10%): {len(big_changes)}개"
-    )
-    send_telegram(summary)
-    print(f"\n📨 알림 전송 완료")
+    total_acq = sum(h['acq_billion'] for h in new_holdings.values())
+    msg = (f"📊 <b>보유내역 업데이트 완료</b>\n\n📅 기준일: {TODAY}\n"
+           f"📌 보유: <b>{len(new_holdings)}개 종목 / 취득가 {total_acq:.0f}억원</b>\n\n"
+           f"✅ 매칭 {len(matched)} · 🔁 ISIN 변경 {len(renamed)} · 🆕 신규 {len(new_isins)} · "
+           f"⚠️ 종료 {len(gone_only)}\n📈📉 취득가 큰 변동(±10%·1억 이상): {len(big_changes(matched))}개")
+    if blocked_reason:
+        msg += f"\n\n⛔ 종료 처리 건너뜀: {blocked_reason}\n(보유내역 파일을 확인해 주세요)"
+    send_telegram(msg)
+    print("\n📨 알림 전송 완료")
 
 
 # ============================================================
 # [메인]
 # ============================================================
+def connect():
+    key = os.environ.get('GCP_SERVICE_ACCOUNT_KEY')
+    if not key:
+        raise RuntimeError("GCP_SERVICE_ACCOUNT_KEY 환경변수(GitHub Secret)가 없습니다")
+    creds = Credentials.from_service_account_info(json.loads(key), scopes=[
+        'https://www.googleapis.com/auth/spreadsheets',
+        'https://www.googleapis.com/auth/drive'])
+    return gspread.authorize(creds).open_by_key(SHEET_ID)
+
+
 def main():
     print(f"🤖 보유내역 자동 업데이트 시작 ({TODAY})")
-    
-    # 1. 최신 파일 찾기
     filepath = find_latest_holdings_file()
     if not filepath:
-        print("⚠ 처리할 파일 없음. 종료.")
         return
-    
-    # 2. 파일 파싱
     new_holdings = parse_holdings_xlsx(filepath)
     if not new_holdings:
-        print("⚠ 파싱 실패. 종료.")
-        return
-    
-    # 3. Google Sheets 연결
-    creds_json = json.loads(os.environ.get('GCP_SERVICE_ACCOUNT_KEY'))
-    creds = Credentials.from_service_account_info(creds_json, scopes=[
-        'https://www.googleapis.com/auth/spreadsheets',
-        'https://www.googleapis.com/auth/drive',
-    ])
-    gc = gspread.authorize(creds)
-    sh = gc.open_by_key(SHEET_ID)
+        print("⚠ 파싱 실패 또는 보유 종목 없음 → 시트를 건드리지 않고 종료.")
+        send_telegram(f"⛔ 보유내역 파일을 읽지 못해 업데이트를 건너뜀: {os.path.basename(filepath)}")
+        raise SystemExit(1)
+
+    sh = connect()
     ws_portfolio = sh.get_worksheet(SHEET_PORTFOLIO)
-    
-    # 4. 포트폴리오 로드 + 컬럼 확보
     portfolio_rows, header_map, headers = load_portfolio(ws_portfolio)
     header_map = ensure_holding_columns(ws_portfolio, headers, header_map)
-    
-    # 5. 비교
-    comparison = compare_holdings(portfolio_rows, header_map, new_holdings)
-    
-    # 6. 업데이트
-    #    순서 주의: 기존 종목 갱신 → 사라진 종목 행 삭제 → 신규 추가.
-    #    (삭제를 먼저 해서 행을 당긴 뒤 신규를 맨 아래에 붙여야 빈 행이 안 생김.
-    #     단 mark_gone_isins에 넘기는 row_idx는 삭제 전 원본 기준이므로,
-    #     update_portfolio_sheet 다음, add_new 이전에 삭제해야 안전하다.)
-    update_portfolio_sheet(ws_portfolio, header_map, 
-                          comparison['matched'], new_holdings)
-    # ISIN 변경 갱신은 행 삭제보다 먼저 (삭제하면 row_idx가 밀리므로)
-    update_renamed_isins(ws_portfolio, header_map, comparison.get('renamed', []))
-    mark_gone_isins(sh, ws_portfolio, header_map, comparison['gone_isins'])
-    add_new_isins_to_portfolio(ws_portfolio, header_map, 
-                                comparison['new_isins'], new_holdings)
-    
-    # 7. 변동 이력 기록
-    record_change_history(sh, comparison['matched'], 
-                          comparison['new_isins'], 
-                          comparison['gone_isins'], 
-                          new_holdings)
-    
-    # 8. 텔레봇 알림
-    send_alerts(comparison['matched'], comparison['new_isins'],
-                comparison['gone_isins'], new_holdings)
-    
-    print(f"\n🏁 완료!")
+    cmp_ = compare_holdings(portfolio_rows, header_map, new_holdings)
+
+    portfolio_count = len({_cell(r, header_map['isin_col']) for r in portfolio_rows
+                           if _cell(r, header_map['isin_col']).startswith('KR')})
+    ok, blocked_reason = deletion_allowed(new_holdings, portfolio_count)
+    if not ok:
+        print(f"⛔ 종료 처리 건너뜀: {blocked_reason}")
+
+    # 순서: 칸 갱신(행 번호 그대로) → 행 삭제(아래부터) → 신규 추가(맨 아래)
+    write_matched_and_renamed(ws_portfolio, header_map, cmp_['matched'], cmp_['renamed'])
+    deleted = remove_rows(sh, ws_portfolio, header_map,
+                          cmp_['gone'] if ok else [], cmp_['dups']) if (ok or cmp_['dups']) else []
+    add_new_isins_to_portfolio(ws_portfolio, header_map, cmp_['new_isins'], new_holdings)
+    try:
+        record_change_history(sh, cmp_['matched'], cmp_['new_isins'], deleted, new_holdings)
+    except Exception as e:
+        print(f"  ⚠ 변동이력 기록 실패 (계속 진행): {e}")
+    send_alerts(cmp_['matched'], cmp_['renamed'], cmp_['new_isins'], deleted, new_holdings,
+                blocked_reason=blocked_reason)
+    print("\n🏁 완료!")
 
 
 if __name__ == '__main__':

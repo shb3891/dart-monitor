@@ -30,8 +30,8 @@ from google.oauth2.service_account import Credentials
 # ============================================================
 # [설정]
 # ============================================================
-SEIBRO_KEY = os.environ.get('SEIBRO_KEY', 'e1e03a31bc0583fc0c853d4c41a0dc018dc4d2aa21c363c3d6b1b0b96e85221b')
-DART_KEY   = os.environ.get('DART_API_KEY', 'bfc4e4e445de4727ae0bcc27e80ba5cf0e3818e6')
+SEIBRO_KEY = os.environ.get('SEIBRO_KEY', '')  # 키는 환경변수로만
+DART_KEY   = os.environ.get('DART_API_KEY', '')
 SHEET_ID   = os.environ.get('SHEET_ID',   '1s73BDNtCPe5mOs9EjBE5npEfcaNtYRyWJxRBUmJI-WA')
 
 SEIBRO_BASE = "https://seibro.or.kr/OpenPlatform/callOpenAPI.jsp"

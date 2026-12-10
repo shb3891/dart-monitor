@@ -1,0 +1,28 @@
+name: Keepalive
+
+# 공개 레포는 60일 동안 커밋이 없으면 GitHub가 예약 실행(schedule)을 자동으로 꺼 버린다.
+# 매월 1일·15일에 예약 워크플로를 다시 '활성화' 처리해 그 60일 타이머를 초기화한다.
+on:
+  schedule:
+    - cron: '41 3 1,15 * *'   # 매월 1일·15일 KST 12:41
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Re-enable scheduled workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for wf in hourly_monitor.yml daily_audit.yml monthly_recheck.yml keepalive.yml; do
+            if gh api -X PUT "repos/${{ github.repository }}/actions/workflows/$wf/enable" --silent; then
+              echo "✅ $wf"
+            else
+              echo "⚠ $wf (없거나 실패)"
+            fi
+          done

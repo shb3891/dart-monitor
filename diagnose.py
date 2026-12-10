@@ -1,7 +1,11 @@
-import requests, zipfile, io, xml.etree.ElementTree as ET, re
+import os, requests, zipfile, io, xml.etree.ElementTree as ET, re
 
-SEIBRO_KEY  = 'e1e03a31bc0583fc0c853d4c41a0dc018dc4d2aa21c363c3d6b1b0b96e85221b'
-DART_KEY    = 'bfc4e4e445de4727ae0bcc27e80ba5cf0e3818e6'
+# 키는 환경변수로만 받는다 (공개 레포에 키를 적으면 그대로 유출됨)
+#   실행 예: SEIBRO_KEY=... DART_API_KEY=... python diagnose.py
+SEIBRO_KEY  = os.environ.get('SEIBRO_KEY', '')
+DART_KEY    = os.environ.get('DART_API_KEY', '')
+if not SEIBRO_KEY or not DART_KEY:
+    raise SystemExit("SEIBRO_KEY / DART_API_KEY 환경변수를 설정하세요")
 SEIBRO_BASE = "https://seibro.or.kr/OpenPlatform/callOpenAPI.jsp"
 DART_BASE   = "https://opendart.fss.or.kr/api"
 
