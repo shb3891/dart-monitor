@@ -7,18 +7,21 @@ import io
 import requests
 import xml.etree.ElementTree as ET
 import gspread
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+
+
+def now_kst():
+    return datetime.now(timezone(timedelta(hours=9))).replace(tzinfo=None)
 from google.oauth2.service_account import Credentials
 
 # ============================================================
 # [설정]
 # ============================================================
-SEIBRO_KEY  = os.environ.get('SEIBRO_KEY', 'e1e03a31bc0583fc0c853d4c41a0dc018dc4d2aa21c363c3d6b1b0b96e85221b')
-DART_KEY    = (
-    os.environ.get('DART_API_KEY') or
-    os.environ.get('DART_KEY') or
-    'bfc4e4e445de4727ae0bcc27e80ba5cf0e3818e6'
-)
+# 키는 GitHub Secrets(환경변수)로만 받는다. 코드에 키를 적지 말 것 (공개 레포).
+SEIBRO_KEY  = os.environ.get('SEIBRO_KEY', '')
+DART_KEY    = os.environ.get('DART_API_KEY') or os.environ.get('DART_KEY') or ''
+if not SEIBRO_KEY or not DART_KEY:
+    raise RuntimeError("SEIBRO_KEY / DART_API_KEY 환경변수(GitHub Secrets)가 필요합니다")
 SHEET_ID    = os.environ.get('SHEET_ID', '1s73BDNtCPe5mOs9EjBE5npEfcaNtYRyWJxRBUmJI-WA')
 DART_BASE   = "https://opendart.fss.or.kr/api"
 SEIBRO_BASE = "https://seibro.or.kr/OpenPlatform/callOpenAPI.jsp"
@@ -150,7 +153,7 @@ def write_header(ws):
         'backgroundColor': {'red': 0.2, 'green': 0.4, 'blue': 0.8},
         'horizontalAlignment': 'CENTER',
     })
-    ws.update([[f"최종 업데이트: {datetime.now().strftime('%Y-%m-%d %H:%M')}"]], range_name='K1')
+    ws.update([[f"최종 업데이트: {now_kst().strftime('%Y-%m-%d %H:%M')} (KST)"]], range_name='K1')
     time.sleep(1.0)
 
 # ============================================================
@@ -277,7 +280,7 @@ def check_audit_reports():
     else:
         print(f"🚀 전체 {len(holdings)}개 종목 확인\n")
 
-    today = datetime.now()
+    today = now_kst()
     deadline = datetime(2026, 3, 31)
     before_deadline = today <= deadline
 

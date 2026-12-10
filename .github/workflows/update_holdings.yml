@@ -1,8 +1,8 @@
 name: Update Holdings
 
 # 보유내역 자동 업데이트
-# - holdings/ 폴더에 새 xlsx 파일이 push되면 자동 실행
-# - 수동 실행도 가능
+# - holdings/ 폴더에 새 xlsx 파일이 push되면 자동 실행 (수동 실행도 가능)
+# - 끝나면 Hourly Dart Monitor를 한 번 실행시켜 신규 종목의 발행조건을 바로 채운다
 on:
   push:
     paths:
@@ -10,34 +10,46 @@ on:
       - 'holdings/**.xls'
   workflow_dispatch:
 
+# main.py와 같은 그룹: 시트를 동시에 고치지 않도록 차례로 실행
+concurrency:
+  group: portfolio-sheet
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write   # 끝난 뒤 Hourly Dart Monitor 실행용
+
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    
+    timeout-minutes: 20
+
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
-      
+        uses: actions/checkout@v5
+
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           cache: 'pip'
-      
+
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          if [ -f requirements.txt ]; then
-            pip install -r requirements.txt
-          else
-            pip install gspread google-auth requests python-dateutil pandas openpyxl
-          fi
-      
+          pip install -r requirements.txt
+
       - name: Run Holdings Update
         env:
           GCP_SERVICE_ACCOUNT_KEY: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SHEET_ID: ${{ secrets.SHEET_ID }}
+          PYTHONUNBUFFERED: '1'
         run: python update_holdings.py
+
+      - name: Refresh issue terms (run Hourly Dart Monitor)
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run hourly_monitor.yml --repo "${{ github.repository }}" --ref "${{ github.ref_name }}"

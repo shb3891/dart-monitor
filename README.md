@@ -12,7 +12,7 @@
 
 | 파일 | 역할 | 실행 주기 |
 |---|---|---|
-| `main.py` | 시트 자동 갱신 (포트폴리오 + 풋콜스케줄 + 자본변동) | 평일 장중 10분 / 장외 1시간 |
+| `main.py` | 시트 자동 갱신 (포트폴리오 + 자동점검 + 풋콜스케줄 + 자본변동) | 평일 KST 07·09·11·13·15·18시 13분 / 주말 10시 13분 |
 | `audit_check.py` | 감사보고서 추적 | 매일 KST 09:00 |
 | `update_holdings.py` | 보유내역 xlsx 자동 처리 | holdings/ 폴더에 push 시 |
 
@@ -22,8 +22,27 @@
 .github/workflows/
 ├── hourly_monitor.yml    # main.py
 ├── daily_audit.yml       # audit_check.py
-├── update_holdings.yml   # update_holdings.py
-└── monthly_recheck.yml   # 보류
+├── update_holdings.yml   # update_holdings.py (끝나면 hourly_monitor 한 번 실행)
+├── monthly_recheck.yml   # 보류
+└── keepalive.yml         # 60일 무활동 시 예약 실행이 꺼지는 것 방지 (매월 1·15일)
+```
+
+`hourly_monitor`와 `update_holdings`는 같은 동시실행 그룹(`portfolio-sheet`)이라 동시에 돌지 않습니다.
+
+### v3.0 동작 원칙 (2026-12)
+
+- **종목코드 기준 쓰기**: 쓰기 직전에 B열을 다시 읽어 그 종목 행에만 씁니다. 행이 지워지거나 추가돼도 값이 밀리지 않습니다.
+- **임시코드**: 콜 부분행사 후 생기는 예탁원 임시코드(끝자리 Z·V 등)는 원래 ISIN으로 복원해 조회합니다. 시트의 코드는 그대로 둡니다.
+- **공시 검증**: 채권 종류(CB/EB/BW)와 본문의 회차·납입일이 맞는 발행결정 공시만 씁니다. 다른 회차 공시밖에 없으면 공시값을 바꾸지 않고 Y열에 표시합니다.
+- **빈값 보존**: 이번에 못 가져온 값은 지우지 않습니다. `-`는 "없음 확인"이라 그대로 씁니다.
+- **정정공시·PUT 파싱**: 기재정정 공시를 먼저 읽고(정정사항 표 제외), PUT 표가 공시 뒤쪽에 있어도 찾습니다. 서술형 PUT은 지급일만 추정해 풋콜스케줄에 `N차(지급일)`·`추정`으로 표시합니다.
+- **Y열 자동점검**: 날짜 순서 오류·공시 회차 불일치 등은 연한 빨강, 확인이 필요한 것(PUT 정보 없음, 플로어>행사가 등)은 연한 주황.
+- **건드리지 않는 열**: P(YTP), X(CALL 비율 수동), Z, AB~AD(보유내역). X열에 0~100 숫자를 넣으면 Q열 CALL 비율을 대신합니다.
+
+### 테스트 (네트워크 없이)
+
+```
+python tests/test_offline.py
 ```
 
 ## 🚀 사용법
@@ -50,6 +69,8 @@
 ## 🔧 환경설정
 
 ### Secrets (GitHub Settings → Secrets and variables → Actions)
+
+키·토큰은 **Secrets에만** 넣고 코드에는 절대 적지 마세요 (공개 레포라 그대로 유출됩니다).
 
 ```
 DART_API_KEY           - DART OpenAPI 키

@@ -1,0 +1,361 @@
+"""
+오프라인 전체 흐름 테스트 (네트워크·구글 시트 없이).
+실행:  python tests/test_offline.py     (또는 pytest tests/)
+
+확인하는 것
+  - main.py: 종목코드 기준 쓰기(실행 중 행 삭제·추가에도 밀리지 않음), 임시코드 ISIN 조회,
+             공시 회차 검증, 빈값 보존, 수동 열(P·X·Z·AB~AD) 보존, Y열 자동점검, 풋콜스케줄 유지
+  - update_holdings.py: 지정 칸만 쓰기, 종료/중복/ISIN변경/신규 처리, 대량 삭제 안전장치
+"""
+import asyncio
+import contextlib
+import io
+import os
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.dirname(HERE))
+os.environ.setdefault('SEIBRO_KEY', 'test')
+os.environ.setdefault('DART_API_KEY', 'test')
+os.environ.setdefault('GCP_SERVICE_ACCOUNT_KEY', '{}')
+
+import pandas as pd  # noqa: E402
+import main as M  # noqa: E402
+import update_holdings as U  # noqa: E402
+from fake_sheets import FakeWorksheet, FakeSpreadsheet  # noqa: E402
+from fake_network import World  # noqa: E402
+
+M.time.sleep = lambda *_: None
+U.time.sleep = lambda *_: None
+
+
+async def _nosleep(*_):
+    return None
+
+
+M.asyncio.sleep = _nosleep
+
+HEADER = ['종목명', '예탁원종목코드', '회차', '종류', '발행일', '만기일', 'Coupon', 'YTM', '행사가액',
+          '리픽싱플로어', '권리청구시작', '권리청구종료', 'PUT시작', 'PUT종료', 'PUT상환지급', 'YTP',
+          'CALL비율', 'CALL시작', 'CALL종료', 'YTC', '발행사 주식코드', '교환대상 회사명', '교환대상 주식코드',
+          'CALL 비율(수동)', '', '', '최근업데이트', '취득가(억원)', '시가평가액(억원)', '수익률(%)']
+
+
+def row(**kw):
+    r = [''] * 30
+    keys = {'name': 0, 'isin': 1, 'hosu': 2, 'type': 3, 'issu': 4, 'xpir': 5, 'coupon': 6, 'ytm': 7,
+            'price': 8, 'floor': 9, 'xb': 10, 'xe': 11, 'pb': 12, 'pe': 13, 'pp': 14, 'ytp': 15,
+            'cr': 16, 'cb': 17, 'ce': 18, 'ytc': 19, 'u': 20, 'v': 21, 'w': 22, 'x': 23, 'y': 24, 'z': 25,
+            'aa': 26, 'ab': 27, 'ac': 28, 'ad': 29}
+    for k, v in kw.items():
+        r[keys[k]] = v
+    return r
+
+
+def base_spec(isin, name, hosu, corp, stock, **kw):
+    s = dict(isin=isin, name=name, hosu=str(hosu), type='CB', issu='2025-04-18', xpir='2030-04-18',
+             coupon='0.0', ytm='3.0', price='7,000', floor='4,900', xb='2026-04-18', xe='2030-03-18',
+             puts=[('2026-09-18', '2026-10-18', '2026-10-18', '103.0301'),
+                   ('2027-01-18', '2027-02-18', '2027-04-18', '104.0604')],
+             calls=[('2026-04-18', '2026-05-18', '2026-05-18', '103.0301')], call_ratio='30',
+             corp_code=corp, stock_code=stock)
+    s.update(kw)
+    return s
+
+
+def run_main(ws, world, during=None):
+    M.NET_STATS.update({'seibro_ok': 0, 'seibro_fail': 0, 'dart_ok': 0, 'dart_fail': 0})
+    M.DART_CORP_DICT.clear()
+    M.DART_CORP_NAME_DICT.clear()
+    M.http_get_retry = world.http_get_retry(M.NET_STATS)
+    M._save_corp_cache = lambda: None
+    sh = FakeSpreadsheet(ws)
+
+    def connect():
+        M.sh, M.worksheet = sh, ws
+    M.connect_sheets = connect
+    orig = M.get_mezzanine_data
+    count = {'n': 0}
+
+    def wrapped(isin, existing):
+        count['n'] += 1
+        if during:
+            during(count['n'], ws)
+        return orig(isin, existing)
+    M.get_mezzanine_data = wrapped
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            asyncio.run(M.main())
+    finally:
+        M.get_mezzanine_data = orig
+    return sh, out.getvalue()
+
+
+def find(ws, isin):
+    return [r for r in ws.get_all_values() if len(r) > 1 and r[1] == isin]
+
+
+# ─────────────────────────────────────────────────────────────
+def build_main_case():
+    tmp_base = 'KR6123451B1'
+    tmp_isin = tmp_base + 'Z'
+    canon = M.canonical_isin(tmp_isin)
+    specs = [
+        base_spec('KR6111111A11', '가나전자', 3, '00000001', '111110'),
+        base_spec(canon, '임시코드제약', 16, '00000002', '123450', issu='2025-08-14', xpir='2030-08-14',
+                  xb='2026-08-14', xe='2030-07-14'),
+        base_spec('KR6234561C43', '오염전자', 6, '00000003', '234560'),
+        base_spec('KR6222221B22', '다른회차', 3, '00000004', '222220', doc_hosu='4'),     # 다른 회차 공시만
+        base_spec('KR6333331C33', '실패전자', 2, '00000005', '333330', seibro_fail=True),
+        base_spec('KR6444441D44', '본문실패', 5, '00000006', '444440', doc_fail=True),
+        base_spec('KR6555551E55', '교환홀딩스', 1, '00000007', '555550', type='EB',
+                  target_code='005930', target_name='삼성전자'),
+        base_spec('KR6666661F66', '중복산업', 7, '00000008', '666660'),
+        base_spec('KR6777771G77', '수동콜', 2, '00000009', '777770'),
+    ]
+    world = World(specs)
+    values = [HEADER,
+              row(name='가나전자', isin='KR6111111A11', hosu='3', type='CB', floor='7,000', ytp='5.5',
+                  z='메모', ab='10', ac='9.5', ad='-5'),
+              row(name='임시코드제약16CB(콜 44.56%)', isin=tmp_isin, ab='87.76'),
+              row(name='합계'),     # 비KR 행 (건드리면 안 됨)
+              row(name='오염전자', isin='KR6234561C43', hosu='3', type='CB', issu='2026-03-20',
+                  xpir='2031-03-20', v='남의교환대상', w='999990', ab='10.7'),
+              row(name='다른회차', isin='KR6222221B22', hosu='3', type='CB', pb='2027-01-01', pe='2027-02-01',
+                  pp='2027-03-01', ytm='4.0', ab='5'),
+              row(name='실패전자', isin='KR6333331C33', hosu='2', type='CB', issu='2024-01-01',
+                  xpir='2029-01-01', ab='3'),
+              row(name='본문실패', isin='KR6444441D44', hosu='5', type='CB', pb='2026-12-01', pe='2026-12-31',
+                  pp='2027-01-15', cr='20', cb='2026-06-01', ce='2027-06-01', ab='4'),
+              row(name='교환홀딩스', isin='KR6555551E55', ab='6'),
+              row(name='중복산업', isin='KR6666661F66', ab='2'),
+              row(name='중복산업', isin='KR6666661F66', ab='2'),
+              row(name='수동콜', isin='KR6777771G77', x='50', ab='1'),
+              ]
+    ws = FakeWorksheet('포트폴리오', values, rows=200, cols=30)
+    return ws, world, tmp_isin
+
+
+def test_main_full_flow():
+    ws, world, tmp_isin = build_main_case()
+    # 기존 풋콜스케줄 (본문실패 종목은 유지돼야 함)
+    sched = FakeWorksheet('풋콜스케줄', [M.SCHEDULE_HEADERS,
+                                         ['KR6444441D44', '본문실패', '풋옵션', '1차', '2026-12-01', '2026-12-31',
+                                          '2027-01-15', '101%', ''],
+                                         ['KR9999999Z99', '없어진종목', '만기', '', '2028-01-01', '', '', '', '']],
+                          rows=50, cols=10)
+
+    # 실행 중(3번째 종목 처리 때) 다른 워크플로가 '가나전자' 위에 행을 끼우고 '합계' 행을 지운 상황
+    def during(n, w):
+        if n == 3:
+            w.grid.insert(1, row(name='새로추가', isin='KR6888881H88', ab='1'))
+            idx = [i for i, r in enumerate(w.grid) if r[0] == '합계'][0]
+            del w.grid[idx]
+            w.grid.append([''] * w.col_count)
+
+    sh, log = None, None
+    orig_ss = FakeSpreadsheet.__init__
+
+    def ss_init(self, portfolio):
+        orig_ss(self, portfolio)
+        self.sheets.append(sched)
+    FakeSpreadsheet.__init__ = ss_init
+    try:
+        sh, log = run_main(ws, world, during=during)
+    finally:
+        FakeSpreadsheet.__init__ = orig_ss
+
+    g = find(ws, 'KR6111111A11')[0]
+    assert g[2] == '3' and g[4] == '2025-04-18' and g[5] == '2030-04-18', g
+    assert g[9] == '4,900', f"플로어 갱신 안 됨: {g[9]}"
+    assert g[12] == '2027-01-18' and g[14] == '2027-04-18', g[12:15]   # 지난 1차 다음의 2차
+    assert g[15] == '5.5' and g[25] == '메모' and g[27] == '10' and g[28] == '9.5', "수동 칸(P/Z/AB/AC)이 바뀜"
+    assert g[26] == M.TODAY
+
+    c = find(ws, tmp_isin)[0]
+    assert c[2] == '16' and c[4] == '2025-08-14', f"임시코드 조회 실패: {c[:6]}"
+    assert c[27] == '87.76'
+
+    d = find(ws, 'KR6234561C43')[0]
+    assert d[2] == '6' and d[4] == '2025-04-18' and d[5] == '2030-04-18', f"오염값 교정 실패: {d[:6]}"
+    assert d[21] == '' and d[22] == '', "CB인데 교환대상 남음"
+
+    p = find(ws, 'KR6222221B22')[0]
+    assert p[12] == '2027-01-01' and p[7] == '4.0', "회차 불일치인데 공시값으로 덮어씀"
+    assert '회차' in p[24], p[24]
+
+    f = find(ws, 'KR6333331C33')[0]
+    assert f[2] == '2' and f[4] == '2024-01-01', "SEIBRO 실패 시 기존값 유지 안 됨"
+    assert 'SEIBRO' in f[24]
+
+    b = find(ws, 'KR6444441D44')[0]
+    assert b[12] == '2026-12-01' and b[16] == '20', f"본문 실패인데 PUT/CALL 지워짐: {b[12:19]}"
+
+    e = find(ws, 'KR6555551E55')[0]
+    assert e[3] == 'EB' and e[21] == '삼성전자' and e[22] == '005930', e[20:23]
+
+    dups = find(ws, 'KR6666661F66')
+    assert len(dups) == 2 and all('중복' in r[24] for r in dups)
+
+    m = find(ws, 'KR6777771G77')[0]
+    assert m[16] == '50', f"X열 수동 CALL 비율 미적용: {m[16]}"
+
+    new = find(ws, 'KR6888881H88')[0]
+    assert new[2] == '' and new[27] == '1', "실행 중 추가된 행을 건드림"
+    assert not any(r[0] == '합계' for r in ws.get_all_values())
+    assert ws.get_all_values()[0][23:25] == ['CALL 비율(수동)', '자동점검']
+
+    s_rows = sched.get_all_values()[1:]
+    kept = [r for r in s_rows if r[0] == 'KR6444441D44']
+    assert kept and kept[0][3] == '1차' and kept[0][7] == '101%', "본문 실패 종목의 기존 일정이 사라짐"
+    assert not any(r[0] == 'KR9999999Z99' for r in s_rows), "시트에 없는 종목 일정이 남음"
+    put_rows = [r for r in s_rows if r[0] == 'KR6111111A11' and r[2] == '풋옵션']
+    assert len(put_rows) == 2, put_rows
+    print("  ✓ main.py 전체 흐름")
+
+
+def test_main_network_down():
+    ws, world, _ = build_main_case()
+    before = [r[:] for r in ws.grid]
+
+    def down(net_stats):
+        def f(url, params=None, timeout=15, kind='generic'):
+            net_stats['seibro_fail' if 'seibro' in url else 'dart_fail'] += 1
+            return None
+        return f
+    world.http_get_retry = down
+    M._load_corp_cache = lambda: False
+    try:
+        run_main(ws, world)
+        raise AssertionError("네트워크 전면 실패인데 중단되지 않음")
+    except SystemExit:
+        pass
+    changed = [(i, j) for i, r in enumerate(ws.grid) for j, v in enumerate(r)
+               if v != before[i][j] and i > 0]
+    assert not changed, f"네트워크 실패인데 시트가 바뀜: {changed[:5]}"
+    print("  ✓ 네트워크 전면 실패 시 시트 보호")
+
+
+def test_helpers():
+    # 체크디지트(공개 ISIN으로 검증): 애플 US0378331005, 삼성전자 보통주 KR7005930003
+    assert M.isin_check_digit('US037833100') == '5'
+    assert M.isin_check_digit('KR700593000') == '3'
+    assert M.canonical_isin('KR700593000Z') == 'KR7005930003'   # 끝자리 문자 → 원래 ISIN
+    assert M.canonical_isin('KR6111111A11') == 'KR6111111A11'   # 정상 코드는 그대로
+    assert M.doc_hosu('1. 사채의 종류 회차 10 종류 무기명식') == '10'
+    assert M.doc_hosu('제 3 회 무기명식 이권부 무보증 사모 전환사채') == '3'
+    assert M.doc_payment_date('16. 납입일 2025년 04월 18일') == '2025-04-18'
+    texts = {'a': '사채의 종류 회차 4 납입일 2025년 04월 18일', 'b': '사채의 종류 회차 3 납입일 2025년 04월 18일'}
+    c, o, st = M.choose_disclosures([('original', 'a', 'x'), ('original', 'b', 'y')], '3', '2025-04-18',
+                                    texts.get)
+    assert (o, st) == ('b', 'verified'), (o, st)
+    _, _, st = M.choose_disclosures([('original', 'a', 'x')], '3', '2025-04-18', texts.get)
+    assert st == 'mismatch'
+    assert M.option_absent(['[조기상환청구권(Put Option)에 관한 사항] 해당사항 없음'], M.PUT_KWS, M.PUT_NONE_RE)
+    assert not M.option_absent(['[조기상환청구권(Put Option)에 관한 사항] 1차 2026-01-01'], M.PUT_KWS,
+                               M.PUT_NONE_RE)
+    assert not M.option_absent([], M.PUT_KWS, M.PUT_NONE_RE)
+    txt = ('12. 납입일 2025년 08월 06일 9. 사채만기일 2030년 08월 06일 [조기상환청구권(Put Option)에 관한 사항] '
+           '본 사채의 사채권자는 본 사채의 발행일로부터 30개월이 되는 2028년 02월 06일 및 이후 매 3개월에 해당되는 '
+           '날에 전자등록금액의 전부 또는 일부에 대하여 만기 전 조기상환을 청구할 수 있다.')
+    est = M.put_dates_from_narrative(txt)
+    assert len(est) == 10 and est[0]['pay_date'] == '2028-02-06' and est[-1]['pay_date'] == '2030-05-06', est
+    assert est[0]['from_date'] == ''          # 청구기간 규칙이 없으면 지급일만
+    est2 = M.put_dates_from_narrative(txt + ' 사채권자는 조기상환지급일의 60일 전부터 30일 전까지 청구한다.')
+    assert (est2[0]['from_date'], est2[0]['to_date']) == ('2027-12-08', '2028-01-07'), est2[0]
+    assert M.put_dates_from_narrative('조기상환을 청구할 수 있다') == []
+    v = {i: '' for i in range(23)}
+    v.update({4: '2025-01-01', 5: '2030-01-01', 12: '2027-02-01', 13: '2027-01-01', 8: '5,000', 9: '6,000'})
+    errors, checks = M.check_row(v, {'basic_ok': True, 'doc_status': 'verified'})
+    assert 'PUT 시작>종료' in errors and any('플로어' in c for c in checks), (errors, checks)
+    print("  ✓ 헬퍼 함수")
+
+
+# ─────────────────────────────────────────────────────────────
+def run_holdings(ws, holdings_rows, sent):
+    d = tempfile.mkdtemp()
+    os.makedirs(os.path.join(d, 'holdings'))
+    pd.DataFrame(holdings_rows).to_excel(os.path.join(d, 'holdings', '261208_보유메자닌.xlsx'), index=False)
+    pd.DataFrame(holdings_rows[:1]).to_excel(os.path.join(d, 'holdings', '261108_보유메자닌.xlsx'), index=False)
+    U.HOLDINGS_DIR = os.path.join(d, 'holdings')
+    sh = FakeSpreadsheet(ws)
+    U.connect = lambda: sh
+    U.send_telegram = lambda m: sent.append(m) or True
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        U.main()
+    return sh, out.getvalue()
+
+
+def _h(isin, name, qty, acq, ev, ret):
+    return {'종목코드': isin, '종목명': name, '수량': qty, '취득가': acq, '시가평가액': ev, '수익률': ret}
+
+
+def test_holdings_flow():
+    values = [HEADER]
+    for i in range(12):
+        values.append(row(name=f'종목{i}', isin=f'KR6{i:06d}A1{i % 10}', hosu='1', type='CB',
+                          issu='2025-01-01', ab='5', ac='5', ad='0', aa='2026-11-08'))
+    values.insert(3, row(name='합계'))
+    values.append(row(name='보유없음', isin='KR6900000Z99', hosu='1', type='CB'))           # 취득가 빈칸
+    values.append(row(name='임시코드전', isin='KR6123451B10', hosu='16', type='CB', issu='2025-08-14',
+                      pb='2027-01-01', ab='80'))
+    values.append(row(name='중복', isin='KR6000003A13', ab='5'))                            # 종목3 중복(덜 채워짐)
+    values.append(row(name='전량상환', isin='KR6500000B11', hosu='2', type='CB', ab='3'))
+    ws = FakeWorksheet('포트폴리오', values, rows=100, cols=30)
+    before = {}
+    for r in ws.get_all_values()[1:]:
+        if r[1]:
+            before.setdefault(r[1], r[:])
+    holdings = [_h(f'KR6{i:06d}A1{i % 10}', f'종목{i}', 1e9, 1.1e9 if i == 0 else 5e8, 5e8, 1.5)
+                for i in range(12)]
+    holdings.append(_h('KR6123451B1Z', '임시코드제약16CB(콜 44.56%)', 8.1e9, 8.77e9, 9e9, 2.6))
+    holdings.append(_h('KR6600000C11', '신규종목3CB', 1e9, 1e9, 1e9, 0))
+    holdings.append(_h('KR6500000B11', '전량상환2CB', 0, 0, 0, 0))
+    sent = []
+    sh, log = run_holdings(ws, holdings, sent)
+    rows = ws.get_all_values()
+    by = {}
+    for r in rows[1:]:
+        by.setdefault(r[1], []).append(r)
+    assert 'KR6900000Z99' not in by, "취득가 빈칸인 보유없음 행이 남음"
+    assert 'KR6500000B11' not in by, "수량 0 종목이 남음"
+    assert len(by['KR6000003A13']) == 1 and by['KR6000003A13'][0][2] == '1', "중복 정리 실패(채워진 행을 남겨야 함)"
+    assert 'KR6123451B1Z' in by and by['KR6123451B1Z'][0][12] == '2027-01-01', "ISIN 변경 시 발행조건 보존 실패"
+    assert 'KR6600000C11' in by and by['KR6600000C11'][0][27] == '10.0'
+    assert any(r[0] == '합계' for r in rows), "비KR 행이 지워짐"
+    g0 = by['KR6000000A10'][0]
+    assert g0[27] == '11.0' and g0[26] == U.TODAY
+    for isin, old in before.items():
+        if isin in by and isin.startswith('KR6') and isin != 'KR6123451B1Z':
+            new = by[isin][0]
+            assert new[:26] == old[:26], f"{isin} 발행조건 칸이 바뀜"
+    closed = sh.worksheet('종료종목').get_all_values()
+    assert {r[2] for r in closed[1:]} == {'KR6900000Z99', 'KR6500000B11', 'KR6000003A13'}, closed
+    hist = sh.worksheet('보유내역_변동이력').get_all_values()
+    assert any(r[3] == '📈 증가' and r[2] == 'KR6000000A10' for r in hist), hist
+    assert any('빠진 종목 2개' in m for m in sent), sent
+    print("  ✓ update_holdings.py 전체 흐름")
+
+
+def test_holdings_safety():
+    values = [HEADER] + [row(name=f'종목{i}', isin=f'KR6{i:06d}A1{i % 10}', ab='5') for i in range(20)]
+    ws = FakeWorksheet('포트폴리오', values, rows=100, cols=30)
+    holdings = [_h(f'KR6{i:06d}A1{i % 10}', f'종목{i}', 1e9, 5e8, 5e8, 0) for i in range(3)]
+    sent = []
+    run_holdings(ws, holdings, sent)
+    assert len([r for r in ws.get_all_values()[1:] if r[1]]) == 20, "안전장치 무시하고 삭제함"
+    assert any('종료 처리 건너뜀' in m for m in sent)
+    print("  ✓ 보유내역 파일이 비정상일 때 삭제 안 함")
+
+
+if __name__ == '__main__':
+    test_helpers()
+    test_main_full_flow()
+    test_main_network_down()
+    test_holdings_flow()
+    test_holdings_safety()
+    print("ALL OK")
