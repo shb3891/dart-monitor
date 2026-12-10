@@ -995,13 +995,21 @@ def put_dates_from_narrative(clean):
         for r in re.finditer(r'(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일\s*[:：]\s*전자등록금액의\s*'
                              r'(\d{2,3}(?:\.\d+)?)\s*%', clean):
             rates[f"{int(r.group(1)):04d}-{int(r.group(2)):02d}-{int(r.group(3)):02d}"] = r.group(4)
+        # 청구기간 규칙: '조기상환지급일(기일)의 60일 전부터 30일 전까지' (매도청구 '매매대금 지급기일' 문구는 제외)
+        win = re.search(r'조\s*기\s*상\s*환\s*(?:지\s*급\s*기?\s*일|기\s*일)[^.]{0,25}?(\d{1,3})\s*일\s*전\s*부\s*터'
+                        r'\s*(\d{1,3})\s*일\s*(?:전|이\s*전)\s*까\s*지', clean)
+        before_from, before_to = (int(win.group(1)), int(win.group(2))) if win else (None, None)
+        if before_from is not None and not (before_from > before_to >= 0):
+            before_from = before_to = None
         out, k = [], 0
         while k < 60:
             d = first + relativedelta(months=step * k)
             if d >= xpir:
                 break
             ds = d.strftime('%Y-%m-%d')
-            out.append({'chasu': k + 1, 'from_date': '', 'to_date': '', 'pay_date': ds,
+            fr = (d - timedelta(days=before_from)).strftime('%Y-%m-%d') if before_from is not None else ''
+            to = (d - timedelta(days=before_to)).strftime('%Y-%m-%d') if before_to is not None else ''
+            out.append({'chasu': k + 1, 'from_date': fr, 'to_date': to, 'pay_date': ds,
                         'rate': rates.get(ds, ''), 'estimated': True})
             k += 1
         if out:
@@ -1076,6 +1084,12 @@ def dart_parse_disclosure(correction_rcept_no, original_rcept_no, xrc_price=''):
             except Exception:
                 pass
         return 'DASH' if dash else ''
+    # 발행 당시 전환·교환·행사가액 (자본변동 추정 점검용)
+    for t in texts_primary:
+        im = re.search(r'(?:전환|교환|행사)\s*가\s*액\s*\(\s*원\s*/\s*주\s*\)\s*[:：]?\s*([0-9][0-9,]+)', t)
+        if im:
+            result['init_price'] = im.group(1)
+            break
     # 정정본·원본 중 숫자로 적힌 값을 우선 (정정본에 '-'로 바뀌고 근거만 문장으로 적힌 경우 원본 숫자 사용).
     # 어디에도 숫자가 없고 '-'만 있으면 리픽싱 없음 → 행사가액 (예전 방식).
     _floors = [_rfxg(t) for t in texts_primary]
@@ -1219,11 +1233,13 @@ def dart_parse_disclosure(correction_rcept_no, original_rcept_no, xrc_price=''):
             est = put_dates_from_narrative(text)
             if est:
                 result['put_schedule'] = est
-                result['put_estimated'] = True
-                nxt = next((p for p in est if p['pay_date'] >= TODAY), est[-1])
+                result['put_estimated'] = 'window' if est[0]['from_date'] else 'pay_only'
+                nxt = next((p for p in est if (p['to_date'] or p['pay_date']) >= TODAY), est[-1])
+                result['put_begin'] = nxt['from_date']
+                result['put_end'] = nxt['to_date']
                 result['put_date'] = nxt['pay_date']
-                print(f"  🔸 서술문 PUT 지급일 추정: {len(est)}개 차수 "
-                      f"({est[0]['pay_date']}~{est[-1]['pay_date']}) ⚠️청구기간 미기재")
+                print(f"  🔸 서술문 PUT 일정 계산: {len(est)}개 차수 ({est[0]['pay_date']}~{est[-1]['pay_date']})"
+                      + ('' if est[0]['from_date'] else ' ⚠️청구기간 규칙 없음 → 지급일만'))
                 break
     if not result['put_schedule']:
         if option_absent(texts_primary, PUT_KWS, PUT_NONE_RE):
@@ -1538,7 +1554,8 @@ def get_mezzanine_data(isin, existing_row):
         'refix_cycle_months': dart_data.get('refix_cycle_months'),
         'put_schedule': dart_data.get('put_schedule', []),
         'call_schedule': dart_data.get('call_schedule', []),
-        'put_estimated': bool(dart_data.get('put_estimated')),
+        'put_estimated': dart_data.get('put_estimated') or '',
+        'init_price': dart_data.get('init_price', ''),
         'issu_dt': issu_dt, 'xpir_dt': basic_row[3] if len(basic_row) > 3 else '',
     }
 
@@ -1566,10 +1583,16 @@ def build_schedule_rows(data, capital_actions=None):
     for put in data.get('put_schedule', []):
         rate_str = f"{put['rate']}%" if put.get('rate') else ''
         if put.get('estimated'):
-            # 서술형 공시: 지급기일만 알 수 있음 → 봇이 날짜를 읽도록 시작일 칸에 지급일, 차수에 '(지급일)' 표시
-            note = '추정·청구기간 공시 확인' if not capital_note else f"{capital_note} / 추정·청구기간 공시 확인"
-            rows.append([isin, name, '풋옵션', f"{put['chasu']}차(지급일)", put.get('pay_date', ''), '',
-                         put.get('pay_date', ''), rate_str, note])
+            # 서술형 공시에서 계산한 일정 (영업일 보정 없음) → 비고 '추정'
+            if put.get('from_date'):
+                note = '추정(서술형 공시 계산)' if not capital_note else f"{capital_note} / 추정(서술형 공시 계산)"
+                rows.append([isin, name, '풋옵션', f"{put['chasu']}차", put['from_date'], put.get('to_date', ''),
+                             put.get('pay_date', ''), rate_str, note])
+            else:
+                # 청구기간 규칙도 없으면 지급일만 → 봇이 날짜를 읽도록 시작일 칸에 지급일, 차수에 '(지급일)'
+                note = '추정·청구기간 공시 확인' if not capital_note else f"{capital_note} / 추정·청구기간 공시 확인"
+                rows.append([isin, name, '풋옵션', f"{put['chasu']}차(지급일)", put.get('pay_date', ''), '',
+                             put.get('pay_date', ''), rate_str, note])
             continue
         rows.append([isin, name, '풋옵션', f"{put['chasu']}차",
                      put.get('from_date', '') or '', put.get('to_date', '') or '',
@@ -1859,12 +1882,18 @@ def check_row(v, r, dup_count=1, kept=None):
             checks.append('발행사 DART 코드 없음 → 공시 조회 생략')
 
     price, floor = _num(v[8]), _num(v[9])
-    if price and floor and floor > price:
+    init = _num(r.get('init_price'))
+    if price and init and v[3] in ('CB', 'BW') and (price > init * 1.05 or price < init * 0.45):
+        # 리픽싱만으로는 최초가의 약 50~100% 범위를 벗어나기 어렵다 → 주식병합·분할·무상증자 등 추정
+        checks.append(f'자본변동 추정(공시 최초가 {r["init_price"]}→현재 {v[8]}): 플로어가 발행 당시 기준일 수 있음')
+    elif price and floor and floor > price:
         checks.append('플로어>행사가(자본변동 조정 여부 확인)')
     if not v[8]:
         checks.append('행사가액 없음')
-    if r.get('put_estimated'):
+    if r.get('put_estimated') == 'pay_only':
         checks.append('PUT 청구기간 공시에 없음(지급일만 추정)')
+    elif r.get('put_estimated'):
+        checks.append('PUT 일정 서술형 공시로 계산(휴일 미반영)')
     ratio = _num(v[16])
     if ratio and ratio > 0 and (not cb or not ce):
         checks.append('CALL 비율은 있는데 기간 없음')

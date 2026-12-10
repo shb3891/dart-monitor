@@ -263,6 +263,9 @@ def test_helpers():
            '날에 전자등록금액의 전부 또는 일부에 대하여 만기 전 조기상환을 청구할 수 있다.')
     est = M.put_dates_from_narrative(txt)
     assert len(est) == 10 and est[0]['pay_date'] == '2028-02-06' and est[-1]['pay_date'] == '2030-05-06', est
+    assert est[0]['from_date'] == ''          # 청구기간 규칙이 없으면 지급일만
+    est2 = M.put_dates_from_narrative(txt + ' 사채권자는 조기상환지급일의 60일 전부터 30일 전까지 청구한다.')
+    assert (est2[0]['from_date'], est2[0]['to_date']) == ('2027-12-08', '2028-01-07'), est2[0]
     assert M.put_dates_from_narrative('조기상환을 청구할 수 있다') == []
     v = {i: '' for i in range(23)}
     v.update({4: '2025-01-01', 5: '2030-01-01', 12: '2027-02-01', 13: '2027-01-01', 8: '5,000', 9: '6,000'})
