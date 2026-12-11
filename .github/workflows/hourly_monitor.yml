@@ -5,7 +5,10 @@ name: Hourly Dart Monitor
 # 실행 방식 (v3.1)
 #   GitHub의 예약 실행(schedule)은 이 레포에서 대부분 누락된다 (하루 40번 넘게 걸어도 실제 2~4번).
 #   그래서 한국시간 06~21시에 20분마다 깨우고, 맨 앞 'gate' 단계에서 실제로 돌릴지 정한다.
-#     - 마지막으로 실제 갱신한 지 평일 100분, 주말 300분이 안 지났으면 건너뜀 (DART 하루 한도 보호)
+#     - 3시간 간격: 마지막 갱신을 '시작'한 지 170분이 안 지났으면 건너뜀
+#       → 약 3시간마다, 한국시간 06~22시 사이 (시각은 직전 실행을 기준으로 이어짐.
+#         GitHub가 깨우기를 빼먹으면 20~40분 늦어질 수 있음)
+#       간격을 바꾸려면 아래 GAP_MINUTES 값만 고치면 된다.
 #     - 보유내역 업데이트(update_holdings)가 돌고 있으면 건너뜀 (그쪽이 끝나면 이 워크플로를 직접 실행)
 #     - 수동 실행(Run workflow)은 force 기본값이 켜져 있어 항상 실행
 #   건너뛴 실행은 'monitor' 단계가 회색(skipped)으로 보이는 게 정상.
@@ -42,6 +45,7 @@ jobs:
           REPO: ${{ github.repository }}
           EVENT: ${{ github.event_name }}
           FORCE: ${{ inputs.force }}
+          GAP_MINUTES: '170'
         run: |
           set -u
           decide() { echo "run=$1" >> "$GITHUB_OUTPUT"; echo "▶ run=$1 ($2)"; exit 0; }
@@ -56,22 +60,21 @@ jobs:
             decide false "보유내역 업데이트 진행 중"
           fi
 
-          # 마지막으로 'monitor' 단계가 실제로 성공한 시각
+          # 마지막으로 'monitor' 단계가 실제로 성공한 실행의 시작 시각 (시작 기준이라 간격이 밀리지 않음)
           last=""
           for id in $(gh api "repos/$REPO/actions/workflows/hourly_monitor.yml/runs?status=completed&per_page=40" \
                       --jq '.workflow_runs[] | select(.conclusion=="success") | .id'); do
             c=$(gh api "repos/$REPO/actions/runs/$id/jobs" \
-                --jq '.jobs[] | select(.name=="monitor" and .conclusion=="success") | .completed_at' | head -1)
+                --jq '.jobs[] | select(.name=="monitor" and .conclusion=="success") | .started_at' | head -1)
             if [ -n "$c" ]; then last="$c"; break; fi
           done
           if [ -z "$last" ]; then
             decide true "최근 성공 기록 없음"
           fi
 
-          dow=$(TZ=Asia/Seoul date +%u)              # 6,7 = 주말
-          gap=100; [ "$dow" -ge 6 ] && gap=300
+          gap="${GAP_MINUTES:-170}"
           age=$(( ( $(date -u +%s) - $(date -u -d "$last" +%s) ) / 60 ))
-          echo "마지막 갱신: $last (${age}분 전), 기준 ${gap}분"
+          echo "마지막 갱신 시작: $last (${age}분 전), 기준 ${gap}분"
           if [ "$age" -ge "$gap" ]; then
             decide true "${age}분 경과"
           fi
