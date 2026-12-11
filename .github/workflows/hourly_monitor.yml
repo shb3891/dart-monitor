@@ -101,6 +101,22 @@ jobs:
           pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Date key
+        id: day
+        run: echo "day=$(TZ=Asia/Seoul date +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      # DART 기업코드 목록(3.6MB)을 실행마다 받지 않도록 하루 단위로 보관
+      - name: Cache DART corp codes
+        uses: actions/cache@v4
+        with:
+          path: |
+            corp_code_cache.json
+            adjust_cache.json
+          key: dart-corp-${{ steps.day.outputs.day }}-${{ github.run_id }}
+          restore-keys: |
+            dart-corp-${{ steps.day.outputs.day }}-
+            dart-corp-
+
       - name: Run Main Monitor
         env:
           GCP_SERVICE_ACCOUNT_KEY: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
