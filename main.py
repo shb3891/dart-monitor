@@ -50,6 +50,9 @@ import xml.etree.ElementTree as ET
 import re
 import zipfile
 import io
+import builtins
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict, Counter
 from datetime import datetime, timedelta, timezone
 from dateutil.relativedelta import relativedelta
@@ -145,6 +148,26 @@ DART_BASE = "https://opendart.fss.or.kr/api"
 # [네트워크 상태 추적 - 전면 실패 감지용]
 # ============================================================
 NET_STATS = {'seibro_ok': 0, 'seibro_fail': 0, 'dart_ok': 0, 'dart_fail': 0}
+_STATS_LOCK = threading.Lock()
+
+# 종목 조회를 여러 개 동시에 돌린다 (SEIBRO·DART 응답 대기 시간이 대부분이라 순서대로 하면 12분 넘게 걸림).
+# 너무 많이 동시에 부르면 API가 막을 수 있어 4개로 제한. 환경변수 MAX_WORKERS로 조정.
+MAX_WORKERS = max(1, int(os.environ.get('MAX_WORKERS', '4') or 4))
+
+# 동시 실행 중 로그가 뒤섞이지 않도록, 종목별로 출력을 모았다가 순서대로 찍는다.
+_TLS = threading.local()
+
+
+def print(*args, **kwargs):  # noqa: A001 — 모듈 안의 print는 이 함수를 쓴다
+    buf = getattr(_TLS, 'buf', None)
+    if buf is not None and 'file' not in kwargs:
+        kwargs['file'] = buf
+    builtins.print(*args, **kwargs)
+
+
+def _count(key):
+    with _STATS_LOCK:
+        NET_STATS[key] += 1
 
 
 def http_get_retry(url, params=None, timeout=15, kind='generic'):
@@ -155,9 +178,9 @@ def http_get_retry(url, params=None, timeout=15, kind='generic'):
             r = requests.get(url, params=params, timeout=timeout)
             r.raise_for_status()
             if kind == 'seibro':
-                NET_STATS['seibro_ok'] += 1
+                _count('seibro_ok')
             elif kind == 'dart':
-                NET_STATS['dart_ok'] += 1
+                _count('dart_ok')
             return r
         except Exception as e:
             last_err = e
@@ -165,9 +188,9 @@ def http_get_retry(url, params=None, timeout=15, kind='generic'):
                 wait = RETRY_BACKOFF ** attempt
                 time.sleep(wait)
     if kind == 'seibro':
-        NET_STATS['seibro_fail'] += 1
+        _count('seibro_fail')
     elif kind == 'dart':
-        NET_STATS['dart_fail'] += 1
+        _count('dart_fail')
     print(f"  ⚠ HTTP 실패({kind}, {RETRY_MAX}회 재시도 후): {last_err}")
     return None
 
@@ -504,14 +527,15 @@ def detect_all_capital_actions(holdings_with_corp_code, days_back=30):
             unique_corps[corp_code] = (name, isin)
     all_actions = {}
     detected_count = 0
-    for corp_code, (name, isin) in unique_corps.items():
-        actions = detect_capital_actions(corp_code, days_back)
+    items = list(unique_corps.items())
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        found = list(pool.map(lambda kv: detect_capital_actions(kv[0], days_back), items))
+    for (corp_code, (name, isin)), actions in zip(items, found):
         if actions:
             all_actions[name] = actions
             detected_count += len(actions)
             for a in actions:
                 print(f"  📢 {name}: {a['type']} ({a['date']}) - {a['report_name']}")
-        time.sleep(0.3)
     print(f"  → 총 {detected_count}건 감지 (대상 {len(unique_corps)}개 발행사)")
     return all_actions
 
@@ -646,7 +670,12 @@ def dart_search_cb_disclosure(corp_code, issu_dt_str, bond_type='', hosu=''):
     return '', '', ('none' if any_ok else 'http_fail')
 
 
-_DOC_CACHE = {}
+def _doc_cache():
+    """공시 본문 캐시 — 종목 조회를 동시에 돌리므로 스레드마다 따로 둔다."""
+    c = getattr(_TLS, 'doc_cache', None)
+    if c is None:
+        c = _TLS.doc_cache = {}
+    return c
 
 
 def strip_correction_table(text):
@@ -662,12 +691,13 @@ def _parse_document_text(rcept_no):
     """공시 본문 텍스트(기재정정이면 정정사항 표를 뺀 본문). 같은 공시를 다시 받지 않도록 캐시."""
     if not rcept_no:
         return ''
-    if rcept_no in _DOC_CACHE:
-        return _DOC_CACHE[rcept_no]
+    cache = _doc_cache()
+    if rcept_no in cache:
+        return cache[rcept_no]
     text = strip_correction_table(_fetch_document_text(rcept_no))
-    if len(_DOC_CACHE) > 40:
-        _DOC_CACHE.clear()
-    _DOC_CACHE[rcept_no] = text
+    if len(cache) > 40:
+        cache.clear()
+    cache[rcept_no] = text
     return text
 
 
@@ -1485,7 +1515,7 @@ def _is_date(s):
 
 
 def get_mezzanine_data(isin, existing_row):
-    _DOC_CACHE.clear()
+    _doc_cache().clear()
     lookup = canonical_isin(isin)
     if lookup != isin:
         print(f"  🔍 {isin} (임시코드 → 원래 ISIN {lookup}로 조회)", end=' ')
@@ -2104,19 +2134,33 @@ async def main():
         print("⚠ 데이터 없음.")
         return
 
-    results = {}
-    for n, (isin, row) in enumerate(targets, start=1):
-        print(f"\n[{n}/{len(targets)}]", end='')
+    def fetch_one(n, isin, row):
+        _TLS.buf = io.StringIO()
         try:
-            result = get_mezzanine_data(isin, row)
-        except Exception as e:
-            print(f"\n  ❌ {isin} 처리 중 오류 → 이 종목은 기존값 유지: {e}")
-            result = _error_result(isin, row, e)
-        manual_ratio, has_manual = _valid_manual_call_ratio(_cell(row, 23))
-        result['_manual_call_ratio'] = manual_ratio
-        result['_has_manual_call'] = has_manual
-        results[isin] = result
-        await asyncio.sleep(1.0)
+            print(f"\n[{n}/{len(targets)}]", end='')
+            try:
+                result = get_mezzanine_data(isin, row)
+            except Exception as e:
+                print(f"\n  ❌ {isin} 처리 중 오류 → 이 종목은 기존값 유지: {e}")
+                result = _error_result(isin, row, e)
+            return result, _TLS.buf.getvalue()
+        finally:
+            _TLS.buf = None
+
+    results = {}
+    started = time.time()
+    print(f"⚡ 동시 조회 {MAX_WORKERS}개")
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        futures = [(isin, row, pool.submit(fetch_one, n, isin, row))
+                   for n, (isin, row) in enumerate(targets, start=1)]
+        for isin, row, fut in futures:          # 원래 순서대로 로그 출력
+            result, log = fut.result()
+            builtins.print(log, end='')
+            manual_ratio, has_manual = _valid_manual_call_ratio(_cell(row, 23))
+            result['_manual_call_ratio'] = manual_ratio
+            result['_has_manual_call'] = has_manual
+            results[isin] = result
+    print(f"\n⏱ 종목 조회 {time.time() - started:.0f}초")
 
     # ── [안전장치] 네트워크 전면 실패면 시트를 건드리지 않음
     seibro_total = NET_STATS['seibro_ok'] + NET_STATS['seibro_fail']
