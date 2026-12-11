@@ -24,6 +24,7 @@ os.environ.setdefault('GCP_SERVICE_ACCOUNT_KEY', '{}')
 
 import pandas as pd  # noqa: E402
 import main as M  # noqa: E402
+import hedge as hedge_mod  # noqa: E402
 import update_holdings as U  # noqa: E402
 from fake_sheets import FakeWorksheet, FakeSpreadsheet  # noqa: E402
 from fake_network import World  # noqa: E402
@@ -128,9 +129,22 @@ def build_main_case():
     world = World(specs)
     # 보유내역 참고 파일 (SEIBRO가 기본정보를 안 주는 종목의 대체값)
     hd = tempfile.mkdtemp()
-    pd.DataFrame([{'종목코드': 'KR6999991J99', '종목명': '보유참고4CB(콜100%)', '수량': 1e9, '취득가': 1e9,
-                   '발행일자': '2025-04-18', '상환일자': '2030-04-18'}]).to_excel(
-        os.path.join(hd, '261208_보유메자닌.xlsx'), index=False)
+    # 펀드 전체 보유내역 형식(자산·종류 열): 채권 + 주식·차입매도·주식선물 + 현금(무시)
+    pd.DataFrame([
+        {'일자': '2026-12-08', '자산': '채권', '종류': '사모회사채', '종목코드': 'KR6999991J99',
+         '종목명': '보유참고4CB(콜100%)', '수량': 1e9, '취득가': 1e9, '발행일자': '2025-04-18', '상환일자': '2030-04-18'},
+        {'일자': '2026-12-08', '자산': '채권', '종류': '사모회사채', '종목코드': 'KR6121212K12',
+         '종목명': '리픽싱전자9CB', '수량': 9e8, '취득가': 9e8},
+        {'일자': '2026-12-08', '자산': '주식', '종류': '등록주식', '구분': '차입', '포지션구분': '차입',
+         '종목코드': '121210', '종목명': '리픽싱전자', '수량': -10000, '취득가': -4.2e8, '평가액': -4e8,
+         '행사가격/종가': 40000, '발행기관명': '리픽싱전자'},
+        {'일자': '2026-12-08', '자산': '주식', '종류': '전환신주', '종목코드': '121210', '종목명': '리픽싱전자9전환(보)',
+         '수량': 5000, '취득가': 2e8, '평가액': 2e8, '행사가격/종가': 40000, '발행기관명': '리픽싱전자'},
+        {'일자': '2026-12-08', '자산': '파생', '종류': '개별주식선물', '구분': '매도', '종목코드': 'KR4AFP710003',
+         '종목명': '리픽싱전자   F 202701 (  10)', '수량': -100, '취득가': -4e7, '평가액': -4e7, '행사가격/종가': 40100},
+        {'일자': '2026-12-08', '자산': '현금', '종류': 'REPO매입', '종목코드': 'KR6064311G49',
+         '종목명': '한국남부발전84-1', '수량': 1e10, '취득가': 9e9},
+    ]).to_excel(os.path.join(hd, '261208_보유메자닌.xlsx'), index=False)
     M.HOLDINGS_DIR = hd
     mt = os.path.join(hd, 'manual_terms.json')
     with open(mt, 'w', encoding='utf-8') as fp:
@@ -162,7 +176,7 @@ def build_main_case():
               row(name='수동콜', isin='KR6777771G77', x='50', ab='1'),
               row(name='보유참고', isin='KR6999991J99', hosu='3', type='EB', issu='2025-11-19',
                   xpir='2030-11-19', v='남의교환대상', w='251270', ab='4'),
-              row(name='리픽싱전자', isin='KR6121212K12', ab='3'),
+              row(name='구리픽싱전자', isin='KR6121212K12', u='121210', ab='3'),     # 사명 변경 전 이름
               row(name='비상장홀딩스', isin='KR6131313L13', ab='3'),
               ]
     ws = FakeWorksheet('포트폴리오', values, rows=200, cols=30)
@@ -255,6 +269,18 @@ def test_main_full_flow():
 
     s_rows = sched.get_all_values()[1:]
     assert any(r[0] == 'KR6131313L13' and r[2] == '풋옵션' for r in s_rows), "수동 PUT 일정이 풋콜스케줄에 없음"
+
+    # 별칭사전: 알려진 사명변경 + 주식코드 같은데 이름이 바뀐 행
+    al = [r[:2] for r in sh.worksheet('별칭사전').get_all_values()[1:]]
+    assert ['탑코', '엔키홀딩스'] in al and ['구리픽싱전자', '리픽싱전자'] in al, al
+    assert '엔키홀딩스' in M.name_variants('탑코') and '구리픽싱전자' in M.name_variants('리픽싱전자')
+    # 주식·헤지현황: 차입매도 1만주 + 선물 100계약×10 / 전환가능 9억÷40,000 = 22,500주, 전환신주 5,000주
+    hv = sh.worksheet('주식·헤지현황').get_all_values()
+    hr = next(r for r in hv[1:] if r[1] == '121210')
+    assert (hr[5], hr[7], hr[8], hr[9]) == ('22500', '5000', '10000', '1000'), hr
+    assert hr[11] == str(round(11000 / 27500 * 100, 1)) and '2027-01물 100계약(매도)' in hr[17], hr
+    assert not any(r[1] == '' and r[2] == '한국남부발전84-1' for r in hv), "현금·REPO 줄이 헤지 탭에 들어감"
+
 
     kept = [r for r in s_rows if r[0] == 'KR6444441D44']
     assert kept and kept[0][3] == '1차' and kept[0][7] == '101%', "본문 실패 종목의 기존 일정이 사라짐"
@@ -357,6 +383,40 @@ def test_helpers():
                                      '매도청구권 매매일 매매가액 상환율 1차 2026-12-24 까지 2027-02-01 107.7383% '
                                      '(3) 대금지급')
     assert sched and (sched[0]['from_date'], sched[0]['pay_date']) == ('2026-12-24', '2027-02-01'), sched
+    # 주식·헤지: 증권사별로 나뉜 선물, EB 교환대상 연결, ISIN으로 발행사 찾기, 종료 메자닌
+    recs = [
+        {'자산': '주식', '종류': '등록주식', '종목코드': 32820, '종목명': '우리기술', '수량': -100, '구분': '차입',
+         '취득가': -1000000, '평가액': -900000, '행사가격/종가': 9000},
+        {'자산': '주식', '종류': '등록주식', '종목코드': '196170', '종목명': '알테오젠', '수량': 50},
+        {'자산': '파생', '종류': '개별주식선물', '종목명': '알테오젠   F 202701 (  10)', '수량': -3},
+        {'자산': '파생', '종류': '개별주식선물', '종목명': '알테오젠   F 202701 (  10)', '수량': -2},
+        {'자산': '주식', '종류': '등록주식', '종목코드': '131970', '종목명': '두산테스나', '수량': 10},
+        {'자산': '채권', '종목코드': 'KR6032821FBZ', '수량': 1e8},
+        {'자산': '채권', '종목코드': 'KR6990001A11', '수량': 2e8},
+    ]
+    eq, face, _ = hedge_mod.parse_positions(recs)
+    assert eq['032820']['short'] == 100 and eq['196170']['fut'] == 50
+    assert eq['196170']['fut_notes'] == ['2027-01물 5계약(매도)'], eq['196170']['fut_notes']
+    srows = [['우리기술', 'KR6032821FBZ', '19', 'CB', '', '', '', '', '10,000'] + [''] * 14,
+             ['PS일렉', 'KR6990001A11', '5', 'EB', '', '', '', '', '100,000'] + [''] * 11 + ['', '두산테스나', '131970']]
+    hr = {r[1]: r for r in hedge_mod.build_hedge_rows(
+        eq, face, srows, [['2026-12-11', '우리기술12CB', 'KR6032821E11', '', '']], '2026-12-10', '2026-12-11')}
+    assert hr['032820'][5] == 10000 and hr['032820'][11] == 1.0 and '우리기술12CB' in hr['032820'][16]
+    assert hr['131970'][3].startswith('PS일렉 5EB') and hr['131970'][5] == 2000
+    assert hr['196170'][11] == 100.0 and '보유 메자닌 없음' in hr['196170'][17]
+    d = hedge_mod.diff_rows([['2026-11-08', '032820', '우리기술', '', '', '', '', '', 80, '']],
+                           list(hr.values()), '2026-12-10', '2026-11-08')
+    assert ['2026-12-10', '2026-11-08', '032820', '우리기술', '차입매도', 80, 100, 20] in d, d
+    # 상호변경안내 본문
+    doc = ('20260910 엔키AX 상호변경안내 탑코미디어/상호변경안내/(2026.09.10)상호변경안내 상호변경안내 1. 변경내용 '
+           '가. 변경전 국문 주식회사 탑코미디어 영문 Topco Media Co.,Ltd. 나. 변경후 국문 주식회사 엔키에이엑스(엔키AX) '
+           '영문 ANKEY AX Co.,Ltd. 2. 변경사유 기업 이미지 제고 … 상호 약명(종목명)을 아래와 같이 사용할 예정입니다. '
+           '. 국문 : 엔키AX . 영문 : ANKEY AX')
+    assert M.parse_rename_doc(doc) == [('탑코미디어', '엔키에이엑스'), ('엔키에이엑스', '엔키AX')], M.parse_rename_doc(doc)
+    doc2 = ('DB금융스팩6호/상호변경안내/(2019.12.24)상호변경안내 1. 변경내용 가. 변경전 국문 디비금융제6호기업인수목적 '
+            '주식회사 영문 DB Finance 나. 변경후 국문 주식회사 네온테크 영문 Neontech Co., Ltd. 2. 변경사유 합병')
+    assert ('디비금융제6호기업인수목적', '네온테크') in M.parse_rename_doc(doc2)
+    assert ('DB금융스팩6호', '디비금융제6호기업인수목적') in M.parse_rename_doc(doc2)
     print("  ✓ 헬퍼 함수")
 
 
@@ -427,6 +487,25 @@ def test_holdings_flow():
     print("  ✓ update_holdings.py 전체 흐름")
 
 
+def test_holdings_full_format():
+    """펀드 전체 보유내역(자산·종류 열): 메자닌 채권만 포트폴리오 대상"""
+    d = tempfile.mkdtemp()
+    f = os.path.join(d, 'x.xlsx')
+    pd.DataFrame([
+        {'자산': '채권', '종류': '사모회사채', '종목코드': 'KR6000001A11', '종목명': '가나1CB', '수량': 1e9, '취득가': 1e9},
+        {'자산': '채권', '종류': '공모회사채', '종목코드': 'KR6000002A11', '종목명': '한진124-1', '수량': 1e9, '취득가': 1e9},
+        {'자산': '채권', '종류': '공모회사채', '종목코드': 'KR6000003A11', '종목명': '다라3CB', '수량': 1e9, '취득가': 1e9},
+        {'자산': '현금', '종류': 'REPO매입', '종목코드': 'KR6000004A11', '종목명': '카드1', '수량': 1e9, '취득가': 1e9},
+        {'자산': '파생', '종류': '개별주식선물', '종목코드': 'KR4AFP710003', '종목명': '알테오젠 F', '수량': -5,
+         '취득가': -1e8},
+        {'자산': '기타자산', '종류': '외부수익증권', '종목코드': 'KRZ501001841', '종목명': 'MMF', '수량': 1e9, '취득가': 1e9},
+    ]).to_excel(f, index=False)
+    with contextlib.redirect_stdout(io.StringIO()):
+        h = U.parse_holdings_xlsx(f)
+    assert set(h) == {'KR6000001A11', 'KR6000003A11'}, set(h)
+    print("  ✓ 보유내역 전체 형식: 메자닌 채권만")
+
+
 def test_holdings_safety():
     values = [HEADER] + [row(name=f'종목{i}', isin=f'KR6{i:06d}A1{i % 10}', ab='5') for i in range(20)]
     ws = FakeWorksheet('포트폴리오', values, rows=100, cols=30)
@@ -443,5 +522,6 @@ if __name__ == '__main__':
     test_main_full_flow()
     test_main_network_down()
     test_holdings_flow()
+    test_holdings_full_format()
     test_holdings_safety()
     print("ALL OK")
