@@ -392,7 +392,7 @@ def send_telegram_alert(bot_token, chat_id, message):
         }, timeout=10)
         return r.status_code == 200
     except Exception as e:
-        print(f"  ⚠ 텔레그램 전송 실패: {e}")
+        print(f"  ⚠ 텔레그램 전송 실패 ({type(e).__name__})")   # 예외 문구에 봇 주소(토큰)가 섞일 수 있음
         return False
 
 
