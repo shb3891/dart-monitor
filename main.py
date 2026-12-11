@@ -2015,6 +2015,65 @@ def scan_rename_history(corp_codes):
     print(f"  🔎 사명 변경 이력 첫 확인: {len(todo)}개 회사")
 
 
+def collect_official_names(corp_codes):
+    """DART 기업개황: 정식 회사명 ↔ 종목명(약칭)이 다르면 별칭사전에 (예: 넥스트엔터테인먼트월드 ↔ NEW).
+    회사마다 30일에 한 번만 조회 (adjust_cache)."""
+    todo, n = [], 0
+    for cc in sorted({c for c in corp_codes if c}):
+        with _ADJ_LOCK:
+            hit = _ADJ_CACHE.get(f"{ADJ_PARSER_VER}:coinfo1:{cc}")
+        if hit and _is_date(hit[2]) and \
+                (datetime.strptime(TODAY, '%Y-%m-%d') - datetime.strptime(hit[2], '%Y-%m-%d')).days < 30:
+            continue
+        todo.append(cc)
+
+    def one(cc):
+        r = http_get_retry(f"{DART_BASE}/company.json", params={'crtfc_key': DART_KEY, 'corp_code': cc},
+                           timeout=15, kind='dart')
+        try:
+            d = r.json() if r is not None else {}
+        except Exception:
+            d = {}
+        if d.get('status') == '000':
+            with _ADJ_LOCK:
+                _ADJ_CACHE[f"{ADJ_PARSER_VER}:coinfo1:{cc}"] = [d.get('corp_name', ''), d.get('stock_name', ''), TODAY]
+    if todo:
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            list(pool.map(one, todo))
+        print(f"  🔎 기업개황(정식명칭·종목명) 조회: {len(todo)}개 회사")
+    for cc in sorted({c for c in corp_codes if c}):
+        with _ADJ_LOCK:
+            hit = _ADJ_CACHE.get(f"{ADJ_PARSER_VER}:coinfo1:{cc}")
+        if not hit:
+            continue
+        full, short = _corp_clean(hit[0]), _corp_clean(hit[1])
+        if full and short and add_alias(full, short, '자동(정식명칭↔종목명)', f"DART 기업개황 {cc}"):
+            n += 1
+    return n
+
+
+def holdings_name_pairs():
+    """보유내역의 종목명(약칭) ↔ 발행기관명(정식명칭). 예: SK하이닉스 ↔ 에스케이하이닉스, 케이지모빌리티 ↔ KG모빌리티"""
+    n = 0
+    for x in HOLD_RECORDS:
+        asset = str(x.get('자산', '') or '').strip()
+        name, issuer = str(x.get('종목명', '') or '').strip(), str(x.get('발행기관명', '') or '').strip()
+        if issuer in ('', 'nan') or name in ('', 'nan'):
+            continue
+        if asset == '주식':
+            if re.search(r'\(보\)|우선주|RCPS|공모주|전환|신주', name):
+                continue       # 전환신주·공모주 등 임시 종목명
+        elif asset == '채권':
+            name = re.sub(r'\s*\d+\s*(CB|EB|BW).*$', '', name)
+            if not re.search(r'\d+\s*(CB|EB|BW)', str(x.get('종목명', ''))):
+                continue
+        else:
+            continue
+        if add_alias(_corp_clean(issuer), _corp_clean(name), '자동(보유내역 표기)', '발행기관명 ↔ 종목명'):
+            n += 1
+    return n
+
+
 def collect_dart_renames():
     n, latest = 0, {}
     for rno, (rdt, corp) in sorted(RENAME_DOCS.items()):
@@ -2958,6 +3017,10 @@ async def main():
     if API_DART:
         scan_rename_history(corps)
     collect_dart_renames()
+    n_off = collect_official_names(corps) if API_DART else 0
+    n_hold = holdings_name_pairs()
+    if n_off or n_hold:
+        print(f"  🔁 정식명칭↔종목명 {n_off}쌍, 보유내역 표기 {n_hold}쌍 추가")
     save_new_aliases()
     save_adjust_cache()
 

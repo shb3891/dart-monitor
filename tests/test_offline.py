@@ -417,6 +417,27 @@ def test_helpers():
             '주식회사 영문 DB Finance 나. 변경후 국문 주식회사 네온테크 영문 Neontech Co., Ltd. 2. 변경사유 합병')
     assert ('디비금융제6호기업인수목적', '네온테크') in M.parse_rename_doc(doc2)
     assert ('DB금융스팩6호', '디비금융제6호기업인수목적') in M.parse_rename_doc(doc2)
+    # 정식명칭 ↔ 종목명: DART 기업개황 + 보유내역 표기
+    saved = (list(M.ALIAS_PAIRS), list(M.NEW_ALIASES), dict(M._ADJ_CACHE), list(M.HOLD_RECORDS), M.http_get_retry)
+
+    class _R:
+        def json(self):
+            return {'status': '000', 'corp_name': '주식회사 넥스트엔터테인먼트월드', 'stock_name': 'NEW'}
+    M.http_get_retry = lambda *a, **k: _R()
+    M.ALIAS_PAIRS.clear()
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert M.collect_official_names(['00000099']) == 1
+    assert 'NEW' in M.name_variants('넥스트엔터테인먼트월드') and '넥스트엔터테인먼트월드' in M.name_variants('new')
+    M.HOLD_RECORDS[:] = [
+        {'자산': '주식', '종목명': 'SK하이닉스', '발행기관명': '에스케이하이닉스'},
+        {'자산': '주식', '종목명': '우리기술12전환(보)', '발행기관명': '우리기술'},
+        {'자산': '채권', '종목명': '케이지모빌리티125CB', '발행기관명': 'KG모빌리티'},
+        {'자산': '채권', '종목명': '한진124-1', '발행기관명': '한진'}]
+    assert M.holdings_name_pairs() == 2
+    assert 'KG모빌리티' in M.name_variants('케이지모빌리티') and 'SK하이닉스' in M.name_variants('에스케이하이닉스')
+    M.ALIAS_PAIRS[:], M.NEW_ALIASES[:] = saved[0], saved[1]
+    M._ADJ_CACHE.clear(); M._ADJ_CACHE.update(saved[2])
+    M.HOLD_RECORDS[:], M.http_get_retry = saved[3], saved[4]
     print("  ✓ 헬퍼 함수")
 
 

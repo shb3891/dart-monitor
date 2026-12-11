@@ -520,7 +520,7 @@ function searchPortfolio(query, portfolio, aliases) {
 }
 
 
-// 별칭사전으로 이어진 이름 모두 (질의 자체 포함). 질의가 별칭의 일부여도 연결한다 (예: '탑코' → '탑코미디어'도)
+// 별칭사전으로 이어진 이름 모두 (질의 자체 포함). 구 사명·현 사명·정식명칭·종목명(예: NEW ↔ 넥스트엔터테인먼트월드)
 function normName(s) {
   return String(s || '').replace(/\s+|\(주\)|㈜|주식회사/g, '').toUpperCase();
 }
@@ -534,7 +534,9 @@ function expandNames(query, aliases) {
     changed = false;
     for (const [a, b] of aliases || []) {
       const na = normName(a), nb = normName(b);
-      const hit = group.has(na) || group.has(nb) || (q.length >= 2 && (na === q || nb === q));
+      // 3글자 이상이면 별칭의 일부만 입력해도 연결 (예: '넥스트엔터' → 넥스트엔터테인먼트월드 ↔ NEW)
+      const hit = group.has(na) || group.has(nb) || (q.length >= 2 && (na === q || nb === q)) ||
+        (q.length >= 3 && (na.includes(q) || nb.includes(q)));
       if (hit && !(group.has(na) && group.has(nb))) {
         group.add(na); group.add(nb); names.add(a); names.add(b);
         changed = true;
