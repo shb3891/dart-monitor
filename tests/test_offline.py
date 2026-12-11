@@ -115,8 +115,15 @@ def build_main_case():
                   target_code='005930', target_name='삼성전자'),
         base_spec('KR6666661F66', '중복산업', 7, '00000008', '666660'),
         base_spec('KR6777771G77', '수동콜', 2, '00000009', '777770'),
+        base_spec('KR6999991J99', '보유참고', 4, '00000010', '999990', seibro_fail=True),   # SEIBRO 없음 → 보유내역
     ]
     world = World(specs)
+    # 보유내역 참고 파일 (SEIBRO가 기본정보를 안 주는 종목의 대체값)
+    hd = tempfile.mkdtemp()
+    pd.DataFrame([{'종목코드': 'KR6999991J99', '종목명': '보유참고4CB(콜100%)', '수량': 1e9, '취득가': 1e9,
+                   '발행일자': '2025-04-18', '상환일자': '2030-04-18'}]).to_excel(
+        os.path.join(hd, '261208_보유메자닌.xlsx'), index=False)
+    M.HOLDINGS_DIR = hd
     values = [HEADER,
               row(name='가나전자', isin='KR6111111A11', hosu='3', type='CB', floor='7,000', ytp='5.5',
                   z='메모', ab='10', ac='9.5', ad='-5'),
@@ -134,6 +141,8 @@ def build_main_case():
               row(name='중복산업', isin='KR6666661F66', ab='2'),
               row(name='중복산업', isin='KR6666661F66', ab='2'),
               row(name='수동콜', isin='KR6777771G77', x='50', ab='1'),
+              row(name='보유참고', isin='KR6999991J99', hosu='3', type='EB', issu='2025-11-19',
+                  xpir='2030-11-19', v='남의교환대상', w='251270', ab='4'),
               ]
     ws = FakeWorksheet('포트폴리오', values, rows=200, cols=30)
     return ws, world, tmp_isin
@@ -190,6 +199,12 @@ def test_main_full_flow():
     f = find(ws, 'KR6333331C33')[0]
     assert f[2] == '2' and f[4] == '2024-01-01', "SEIBRO 실패 시 기존값 유지 안 됨"
     assert 'SEIBRO' in f[24]
+
+    h = find(ws, 'KR6999991J99')[0]
+    assert (h[2], h[3], h[4], h[5]) == ('4', 'CB', '2025-04-18', '2030-04-18'), f"보유내역 대체 실패: {h[2:6]}"
+    assert h[21] == '' and h[22] == '', "CB인데 교환대상 남음"
+    assert h[12] == '2027-01-18', f"보유내역 날짜로 공시를 못 찾음: {h[12:15]}"
+    assert '보유내역' in h[24], h[24]
 
     b = find(ws, 'KR6444441D44')[0]
     assert b[12] == '2026-12-01' and b[16] == '20', f"본문 실패인데 PUT/CALL 지워짐: {b[12:19]}"

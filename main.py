@@ -1436,6 +1436,50 @@ def parse_exercise_info(isin):
 # ============================================================
 # [오케스트레이터]
 # ============================================================
+# ============================================================
+# [보유내역 파일 참고값] — SEIBRO가 기본정보를 안 주는 종목의 대체 + 교차검증
+# ============================================================
+HOLDINGS_DIR = os.environ.get('HOLDINGS_DIR', 'holdings')
+HOLD_REF = {}
+
+
+def load_holdings_reference():
+    """holdings/ 폴더의 최신 보유내역(파일명 YYMMDD 기준)에서 ISIN → 회차·종류·발행일·만기.
+    종목코드와 예탁원종목코드 둘 다로 찾을 수 있게 한다. 실패해도 조용히 빈 사전."""
+    import glob
+    HOLD_REF.clear()
+    try:
+        import pandas as pd
+        files = [f for p_ in ('*.xlsx', '*.xls') for f in glob.glob(os.path.join(HOLDINGS_DIR, p_))
+                 if not os.path.basename(f).startswith('~$')]
+        if not files:
+            return
+        key = lambda f: (int(re.match(r'(\d{6})', os.path.basename(f)).group(1))
+                         if re.match(r'(\d{6})', os.path.basename(f)) else -1)
+        latest = max(files, key=key)
+        df = pd.read_excel(latest)
+        for _, row in df.iterrows():
+            name = str(row.get('종목명', '') or '')
+            m = re.search(r'(\d+)\s*(CB|EB|BW)', name)
+            def d(v):
+                if v is None or (not isinstance(v, str) and pd.isna(v)):
+                    return ''
+                return str(v).strip()[:10]
+            rec = {'name': name, 'hosu': m.group(1) if m else '', 'type': m.group(2) if m else '',
+                   'issu': d(row.get('발행일자')), 'xpir': d(row.get('상환일자'))}
+            for col in ('종목코드', '예탁원종목코드'):
+                code = str(row.get(col, '') or '').strip()
+                if code.startswith('KR'):
+                    HOLD_REF.setdefault(code, rec)
+        print(f"  📁 보유내역 참고값: {os.path.basename(latest)} ({len(HOLD_REF)}개 코드)")
+    except Exception as e:
+        print(f"  ⚠ 보유내역 참고값 읽기 실패 (무시): {e}")
+
+
+def holdings_ref(isin, lookup=''):
+    return HOLD_REF.get(isin) or (HOLD_REF.get(lookup) if lookup else None)
+
+
 def _is_date(s):
     return bool(re.fullmatch(r'\d{4}-\d{2}-\d{2}', str(s or '')))
 
@@ -1459,6 +1503,21 @@ def get_mezzanine_data(isin, existing_row):
             print(f" [발행사 stock_code={issuer_stock_code}, DART 매칭 실패]")
     else:
         print(" [발행사 stock_code 추출 실패]")
+    if not issuer_corp_code:
+        # 비상장·코넥스 등 주식코드로 못 찾으면 시트의 회사명으로 DART 기업코드를 찾는다 (정확히 같은 이름만)
+        nm = re.sub(r'\(.*?\)|\d+\s*(CB|EB|BW).*$', '', _cell(existing_row, 0)).strip()
+        if nm and DART_NAME_DICT.get(nm):
+            issuer_corp_code, issuer_corp_name = DART_NAME_DICT[nm], nm
+            print(f"  ↳ 회사명 '{nm}'으로 DART 기업코드 찾음: {issuer_corp_code}")
+
+    ref = holdings_ref(isin, lookup)
+    basic_source = 'seibro' if basic else ''
+    if not basic and ref and ref.get('issu') and ref.get('xpir') and ref.get('type'):
+        # SEIBRO가 기본정보를 안 주는 종목: 보유내역 파일의 회차·종류·발행일·만기로 대신한다
+        basic = {'secn_nm': ref['name'], 'hosu': ref['hosu'] or '-', 'bond_type': ref['type'],
+                 'issu_dt': ref['issu'], 'xpir_dt': ref['xpir'], 'coupon': ''}
+        basic_source = 'holdings'
+        print(f"   ↳ SEIBRO 기본정보 없음 → 보유내역 파일 값 사용 ({ref['name']})")
 
     if basic:
         bond_type = basic['bond_type']
@@ -1542,7 +1601,8 @@ def get_mezzanine_data(isin, existing_row):
         final_xrc_begin, final_xrc_end = final_xrc_end, final_xrc_begin
 
     return {
-        'isin': isin, 'lookup_isin': lookup, 'basic_ok': bool(basic),
+        'isin': isin, 'lookup_isin': lookup, 'basic_ok': bool(basic), 'basic_source': basic_source,
+        'hold_ref': ref or {},
         'secn_nm': basic['secn_nm'] if basic else '',
         'doc_status': dart_data.get('doc_status', ''),
         'corp_name': corp_name, 'basic_row': basic_row, 'coupon': coupon,
@@ -1870,6 +1930,13 @@ def check_row(v, r, dup_count=1, kept=None):
         errors.append(f'같은 종목코드 행 {dup_count}개(중복)')
 
     if not r.get('_error'):
+        ref = r.get('hold_ref') or {}
+        if r.get('basic_source') == 'seibro' and ref.get('issu') and v[4] and ref['issu'] != v[4]:
+            errors.append(f"보유내역 발행일({ref['issu']})과 다름")
+        if r.get('basic_source') == 'seibro' and ref.get('xpir') and v[5] and ref['xpir'] != v[5]:
+            checks.append(f"보유내역 만기일({ref['xpir']})과 다름")
+        if r.get('basic_source') == 'holdings':
+            checks.append('SEIBRO 기본정보 없음 → 보유내역 파일 기준')
         if not r.get('basic_ok'):
             checks.append('SEIBRO 기본정보 조회 실패 → 회차·발행일·만기 기존 유지')
         if status == 'unverified':
@@ -1999,6 +2066,7 @@ async def main():
     print(f"🔑 DART_KEY: {DART_KEY[:4]}…  / 기준일(KST) {TODAY}")
     if API_DART:
         load_dart_corp_codes()
+    load_holdings_reference()
 
     print("📋 포트폴리오 시트 읽는 중...")
     all_values = worksheet.get_all_values()
@@ -2072,6 +2140,7 @@ async def main():
     last_row = max(len(fresh), 2)
 
     write_data, formats = [], []
+    flagged = []
     merged = {}
     change_log = []
     n_err = n_chk = 0
@@ -2092,6 +2161,8 @@ async def main():
             elif checks:
                 n_chk += 1
             write_data += _ranges_for_row(rn, v, cur_row, check_text, write_updated=not r.get('_error'))
+            if check_text:
+                flagged.append(f"  {'❗' if errors else '•'} 행{rn} {v[0] or isin} {v[2]}{v[3]}: {check_text}")
             color = COLOR_ERROR if errors else (COLOR_CHECK if checks else None)
             if color:
                 formats.append({'range': f'Y{rn}', 'format': {'backgroundColor': color}})
@@ -2112,6 +2183,8 @@ async def main():
         {'range': f'Y2:Y{last_row}', 'format': {'backgroundColor': COLOR_WHITE, 'wrapStrategy': 'CLIP'}},
     ] + formats)
     print(f"  ✅ 자동점검: 오류 {n_err}행, 확인필요 {n_chk}행 (Y열)")
+    for line in sorted(flagged, key=lambda x: (not x.startswith('  ❗'), x)):
+        print(line)
 
     # ── 자본변동 감지 (발행사 기준, 30일)
     active = [isin for isin in results if isin in merged]

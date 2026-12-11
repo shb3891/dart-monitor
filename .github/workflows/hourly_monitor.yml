@@ -2,29 +2,84 @@ name: Hourly Dart Monitor
 
 # main.py 실행: 포트폴리오 시트 발행조건 갱신 + 자동점검(Y열) + 풋콜스케줄 + 자본변동 감지
 #
-# v3.0 실행 주기 (한국시간)
-#   - 평일 07:13 / 09:13 / 11:13 / 13:13 / 15:13 / 18:13 (하루 6회)
-#   - 주말 10:13 (하루 1회)
-#   예전처럼 장중 10분마다 돌리면 1회 실행(15~25분)이 끝나기 전에 다음 실행이 쌓이고,
-#   DART 하루 호출 한도(2만 건)에 가까워진다. SEIBRO·DART 발행조건은 하루 몇 번이면 충분.
-#   (분을 :13으로 둔 이유: 정각에는 GitHub 스케줄이 몰려 지연·누락이 잦다)
+# 실행 방식 (v3.1)
+#   GitHub의 예약 실행(schedule)은 이 레포에서 대부분 누락된다 (하루 40번 넘게 걸어도 실제 2~4번).
+#   그래서 한국시간 06~21시에 20분마다 깨우고, 맨 앞 'gate' 단계에서 실제로 돌릴지 정한다.
+#     - 마지막으로 실제 갱신한 지 평일 100분, 주말 300분이 안 지났으면 건너뜀 (DART 하루 한도 보호)
+#     - 보유내역 업데이트(update_holdings)가 돌고 있으면 건너뜀 (그쪽이 끝나면 이 워크플로를 직접 실행)
+#     - 수동 실행(Run workflow)은 force 기본값이 켜져 있어 항상 실행
+#   건너뛴 실행은 'monitor' 단계가 회색(skipped)으로 보이는 게 정상.
 on:
   schedule:
-    - cron: '13 22 * * 0-4'        # 평일 KST 07:13 (UTC 전날 22:13)
-    - cron: '13 0,2,4,6,9 * * 1-5' # 평일 KST 09:13, 11:13, 13:13, 15:13, 18:13
-    - cron: '13 1 * * 0,6'         # 주말 KST 10:13
+    - cron: '7,27,47 21-23 * * *'   # KST 06:07 ~ 08:47
+    - cron: '7,27,47 0-12 * * *'    # KST 09:07 ~ 21:47
   workflow_dispatch:
+    inputs:
+      force:
+        description: '최근 실행 여부와 상관없이 지금 실행'
+        type: boolean
+        default: true
 
-# 포트폴리오 시트를 쓰는 워크플로(이것 + update_holdings)는 같은 그룹 → 동시에 돌지 않고 차례로 실행
 concurrency:
-  group: portfolio-sheet
+  group: hourly-monitor
   cancel-in-progress: false
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - name: Decide whether to run
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -u
+          decide() { echo "run=$1" >> "$GITHUB_OUTPUT"; echo "▶ run=$1 ($2)"; exit 0; }
+
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "${FORCE:-true}" != "false" ]; then
+            decide true "수동/연쇄 실행"
+          fi
+
+          busy=$(gh api "repos/$REPO/actions/workflows/update_holdings.yml/runs?per_page=5" \
+                 --jq '[.workflow_runs[] | select(.status=="queued" or .status=="in_progress" or .status=="waiting")] | length' || echo 0)
+          if [ "${busy:-0}" -gt 0 ]; then
+            decide false "보유내역 업데이트 진행 중"
+          fi
+
+          # 마지막으로 'monitor' 단계가 실제로 성공한 시각
+          last=""
+          for id in $(gh api "repos/$REPO/actions/workflows/hourly_monitor.yml/runs?status=completed&per_page=40" \
+                      --jq '.workflow_runs[] | select(.conclusion=="success") | .id'); do
+            c=$(gh api "repos/$REPO/actions/runs/$id/jobs" \
+                --jq '.jobs[] | select(.name=="monitor" and .conclusion=="success") | .completed_at' | head -1)
+            if [ -n "$c" ]; then last="$c"; break; fi
+          done
+          if [ -z "$last" ]; then
+            decide true "최근 성공 기록 없음"
+          fi
+
+          dow=$(TZ=Asia/Seoul date +%u)              # 6,7 = 주말
+          gap=100; [ "$dow" -ge 6 ] && gap=300
+          age=$(( ( $(date -u +%s) - $(date -u -d "$last" +%s) ) / 60 ))
+          echo "마지막 갱신: $last (${age}분 전), 기준 ${gap}분"
+          if [ "$age" -ge "$gap" ]; then
+            decide true "${age}분 경과"
+          fi
+          decide false "${age}분 전에 갱신됨"
+
   monitor:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
