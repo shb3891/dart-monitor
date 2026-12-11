@@ -97,7 +97,7 @@ def send_telegram(message: str):
             timeout=10)
         return r.status_code == 200
     except Exception as e:
-        print(f"⚠ 텔레그램 전송 오류: {e}")
+        print(f"⚠ 텔레그램 전송 오류 ({type(e).__name__})")   # 예외 문구에 봇 주소(토큰)가 섞일 수 있음
         return False
 
 

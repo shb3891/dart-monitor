@@ -538,6 +538,120 @@ def test_holdings_safety():
     print("  ✓ 보유내역 파일이 비정상일 때 삭제 안 함")
 
 
+def test_rights_report():
+    """권리현황 엑셀: 월말 발송 시점, 메모 탭 새 종목 추가, 카드 값·색, 발송 표시"""
+    import shutil
+    from datetime import datetime
+    import openpyxl
+    import rights_report as RR
+    K = M.KST
+    f = M.rights_report_base
+    assert f(datetime(2026, 12, 31, 16, 5, tzinfo=K), '') == '2026-12-31'
+    assert f(datetime(2026, 12, 31, 15, 59, tzinfo=K), '') is None
+    assert f(datetime(2026, 12, 31, 18, 0, tzinfo=K), '2026-12-31') is None
+    assert f(datetime(2027, 1, 3, 9, 0, tzinfo=K), '2026-11-30') == '2026-12-31'    # 말일에 못 보냄 → 따라잡기
+    assert f(datetime(2027, 1, 3, 9, 0, tzinfo=K), '2026-12-31') is None
+    assert f(datetime(2027, 1, 6, 9, 0, tzinfo=K), '') is None
+    assert f(datetime(2027, 2, 28, 16, 0, tzinfo=K), '2027-01-31') == '2027-02-28'
+    assert f(datetime(2026, 12, 11, 20, 0, tzinfo=K), '') is None
+
+    sh = FakeSpreadsheet(FakeWorksheet('포트폴리오', [HEADER], rows=10, cols=30))
+    sh.sheets.append(FakeWorksheet(RR.SHEET_MEMO, [
+        RR.MEMO_HEADER,
+        ['2', 'KR6111111A11', '가나전자 3CB', '', '45', '100', '', '고객갑 10억', '주간: 가증권', '비고1'],
+        ['1', 'KR6999999Z99', '없어짐 1CB', '', '10', '50', '', '', '', ''],
+    ], rows=5, cols=12))
+    sh.sheets.append(FakeWorksheet(RR.SHEET_CLAIMS, [
+        RR.CLAIMS_HEADER, ['1', '가나전자 3CB / PUT', '무등급', '고객갑', '3.0%', '2027.01.18']], rows=10, cols=8))
+    oth = [''] * len(RR.OTHERS_HEADER)
+    o1, o2, o3 = oth[:], oth[:], oth[:]
+    o1[:5] = ['1', '우선주', '라마바 RCPS', '무등급', '고객을']
+    o2[:5] = ['2', '비상장', '사아자 보통주', '', '고객병']
+    o3[:5] = ['3', '채권', '차카 1CB - 5억 / 20억', '무등급', '일임']
+    o3[11] = '2026. 1. 10'     # 구글시트가 날짜로 바꿔 보여주는 형식
+    sh.sheets.append(FakeWorksheet(RR.SHEET_OTHERS, [RR.OTHERS_HEADER, o1, o2, o3], rows=10, cols=30))
+    merged = {
+        'KR6111111A11': {0: '가나전자', 2: '3', 3: 'CB', 4: '2025-04-18', 5: '2030-04-18', 6: '0.0', 7: '3.0',
+                         8: '5,000', 9: '4,900', 10: '2026-04-18', 11: '2030-03-18', 12: '2027-01-18',
+                         13: '2027-02-18', 14: '2027-04-18', 15: '', 16: '20', 17: '2026-04-18', 18: '2027-04-18',
+                         19: '3.0', 20: '111110', 21: '', 22: ''},
+        'KR6555551E55': {0: '다라', 2: '1', 3: 'EB', 4: '2026-06-01', 5: '2031-06-01', 6: '1.0', 7: '2.0',
+                         8: '50,000', 9: '50,000', 10: '2027-06-01', 11: '2031-05-01', 12: '-', 13: '-', 14: '-',
+                         16: '-', 21: '삼성전자', 22: '005930'},
+        'KR6000001A01': {0: '일반사채', 2: '84', 3: '', 4: '2024-01-01', 5: '2027-01-01'},
+    }
+    results = {
+        'KR6111111A11': {'refix_cycle_months': 3, 'init_price': '7,000', 'refix_pct': 0.7,
+                         'issue_amount': '10000000000', 'adj_last_date': '2026-10-18',
+                         'put_schedule': [{'from_date': '2027-01-18', 'to_date': '2027-02-18', 'pay_date': '2027-04-18'},
+                                          {'from_date': '2027-04-18', 'to_date': '2027-05-18', 'pay_date': '2027-07-18'}],
+                         'call_schedule': [{'from_date': '2026-04-18', 'to_date': '2026-04-18', 'pay_date': ''},
+                                           {'from_date': '2027-04-18', 'to_date': '2027-04-18', 'pay_date': ''}]},
+        'KR6555551E55': {'issue_amount': '5000000000', 'rfxg_none': True},
+    }
+    saved = (M.sh, M.now_kst, M.RIGHTS_FORCE, M.send_telegram_document, list(M.HOLD_RECORDS))
+    out_dir = tempfile.mkdtemp()
+    sent = []
+
+    def fake_send(path, fname, caption):
+        shutil.copy(path, os.path.join(out_dir, fname))
+        sent.append((fname, caption))
+        return True
+    try:
+        M.sh = sh
+        M.send_telegram_document = fake_send
+        M.HOLD_RECORDS[:] = [{'자산': '채권', '종목코드': 'KR6555551E55', '종목명': '다라1EB', '수량': 3e9}]
+        M.RIGHTS_FORCE = False
+        M.now_kst = lambda: datetime(2026, 12, 11, 20, 0, tzinfo=K)
+        with contextlib.redirect_stdout(io.StringIO()):
+            asyncio.run(M.maybe_send_rights_report(merged, results))
+        assert not sent, "월중인데 보냄"
+        M.now_kst = lambda: datetime(2026, 12, 31, 17, 0, tzinfo=K)
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            asyncio.run(M.maybe_send_rights_report(merged, results))
+            asyncio.run(M.maybe_send_rights_report(merged, results))     # 같은 날 두 번째 → 안 보냄
+        assert len(sent) == 1 and sent[0][0] == '12월말_채권권리현황.xlsx', sent
+        assert '고객갑' not in log.getvalue() and '가나전자' not in log.getvalue(), "로그에 종목·고객이 찍힘"
+        mv = sh.worksheet(RR.SHEET_MEMO).get_all_values()
+        assert mv[0][11] == '마지막 자동발송' and mv[1][11] == '2026-12-31', [r[11:] for r in mv[:2]]
+        new = [r for r in mv if len(r) > 1 and r[1] == 'KR6555551E55']
+        assert new and new[0][0] == '3' and new[0][2] == '다라 1EB' and new[0][5] == '50' and new[0][7] == '', new
+        assert not any(len(r) > 1 and r[1] == 'KR6000001A01' for r in mv), "일반사채가 메모에 들어감"
+
+        wb = openpyxl.load_workbook(os.path.join(out_dir, sent[0][0]))
+        assert wb.sheetnames == ['권리현황 20261231'], wb.sheetnames
+        ws = wb.active
+        assert '2026.12.31 기준' in ws['B1'].value
+        assert ws['D3'].value == '가나전자 3CB / PUT' and ws['D6'].value == '3.0%'
+        top = 8      # 머리말 2행 + 청구현황 1띠(5행)
+        assert ws.cell(top, 4).value == '가나전자 3CB - 45억 / 100억', ws.cell(top, 4).value
+        assert ws.cell(top, 6).value == '다라 1EB - 30억 / 50억', ws.cell(top, 6).value
+        assert ws.cell(top, 4).fill.fgColor.rgb == RR.GREEN and ws.cell(top, 6).fill.fgColor.rgb == RR.YELLOW
+        assert ws.cell(top + 2, 4).value == '고객갑 10억' and ws.cell(top + 17, 4).value == '주간: 가증권'
+        assert ws.cell(top + 8, 4).value == '5,000원 (2026.10.18 변경) → 2027.01.18 변경예정', ws.cell(top + 8, 4).value
+        assert ws.cell(top + 9, 4).value == '70% (7,000원 → 4,900원), 3개월 단위', ws.cell(top + 9, 4).value
+        assert ws.cell(top + 10, 4).value == '2027.01.18 ~ 2027.02.18', ws.cell(top + 10, 4).value
+        assert ws.cell(top + 13, 4).value == '20% (연 3%)', ws.cell(top + 13, 4).value
+        assert ws.cell(top + 14, 4).value.startswith('2027.04.18'), ws.cell(top + 14, 4).value
+        assert ws.cell(top + 9, 6).value == '없음' and ws.cell(top + 13, 6).value == '없음'
+        assert '교환대상: 삼성전자' in ws.cell(top + 18, 6).value
+        assert ws.cell(top + 19, 4).value == '차카 1CB - 5억 / 20억'          # 기타 탭 채권 카드
+        assert ws.cell(top + 25, 4).value == '2026.01.10' and ws.cell(top + 19, 4).fill.fgColor.rgb == RR.GREEN
+        assert ws.cell(top + 38, 4).value == '라마바 RCPS' and ws.cell(top + 57, 4).value == '사아자 보통주'
+
+        M.RIGHTS_FORCE = True
+        with contextlib.redirect_stdout(io.StringIO()):
+            asyncio.run(M.maybe_send_rights_report(merged, results))
+        assert len(sent) == 2 and sent[1][0].startswith('샘플_'), sent
+        assert sh.worksheet(RR.SHEET_MEMO).get_all_values()[1][11] == '2026-12-31', "샘플이 발송 표시를 바꿈"
+    finally:
+        M.sh, M.now_kst, M.RIGHTS_FORCE, M.send_telegram_document = saved[:4]
+        M.HOLD_RECORDS[:] = saved[4]
+        shutil.rmtree(out_dir, ignore_errors=True)
+    print("  ✓ 권리현황 엑셀 (월말 발송·메모 탭·카드 값)")
+
+
 if __name__ == '__main__':
     test_helpers()
     test_main_full_flow()
@@ -545,4 +659,5 @@ if __name__ == '__main__':
     test_holdings_flow()
     test_holdings_full_format()
     test_holdings_safety()
+    test_rights_report()
     print("ALL OK")

@@ -55,6 +55,11 @@ class FakeWorksheet:
                 width = max(width, w)
         return [list(r[:width]) for r in self.grid[:last]]
 
+    def acell(self, label):
+        r0, c0, _, _ = parse_a1(label, self.row_count, self.col_count)
+        v = self.grid[r0][c0] if r0 < self.row_count and c0 < self.col_count else ''
+        return type('Cell', (), {'value': v or None})()
+
     def col_values(self, col):
         vals = [r[col - 1] if col - 1 < len(r) else '' for r in self.grid]
         while vals and vals[-1] == '':

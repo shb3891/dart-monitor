@@ -77,6 +77,7 @@ from dateutil.relativedelta import relativedelta
 from google.oauth2.service_account import Credentials
 
 import hedge
+import rights_report
 
 
 # ============================================================
@@ -892,6 +893,17 @@ def adjust_events_from_docs(docs, hosu, init_price=''):
     return [by_date[d] for d in sorted(by_date)]
 
 
+def _refix_pct(floor0, init, none=False):
+    """발행 당시 플로어 ÷ 최초 가액 → 0.70 같은 비율 (5% 단위로 맞춤). 모르면 None."""
+    f, i = _adj_n(floor0), _adj_n(init)
+    if none or not f or not i:
+        return None
+    for k in range(10, 21):
+        if abs(i * k * 0.05 - f) <= 1.0:
+            return round(k * 0.05, 2)
+    return round(f / i, 3) if 0.3 < f / i <= 1 else None
+
+
 def _won(x):
     return f"{int(math.ceil(round(x, 6) - 1e-9)):,}"
 
@@ -958,6 +970,7 @@ def apply_adjustments(seibro_price, base_floor, no_floor, events, capital_dates,
             base, R = ('floor', e['post'], 1.0), 1.0     # 시가하락 조정이 한도에 닿음 → 그 값이 실제 한도
         prev = e['post']
     last = past[-1]
+    out['last_date'] = last['date']
     vals = [v for e in past for v in (e['pre'], e['post'])]
     if any(e.get('guessed') for e in past):
         print('  ↳ 조정공시 회차 번호가 달라 가액 연속성으로 매칭')
@@ -1486,6 +1499,12 @@ def dart_parse_disclosure(correction_rcept_no, original_rcept_no, xrc_price='', 
             except Exception:
                 pass
         return 'DASH' if dash else ''
+    # 사채 발행총액 (권리현황 카드 '보유 / 발행총액')
+    for t in texts_primary:
+        am = re.search(r'사채의\s*권면\s*(?:\(\s*전자등록\s*\)\s*)?총액\s*\(\s*원\s*\)\s*[:：]?\s*([0-9][0-9,]{6,})', t)
+        if am:
+            result['issue_amount'] = am.group(1).replace(',', '')
+            break
     # 발행 당시 전환·교환·행사가액 (자본변동 추정 점검용)
     for t in texts_primary:
         im = re.search(r'(?:전환|교환|행사)\s*가\s*액\s*\(\s*원\s*/\s*주\s*\)\s*[:：]?\s*([0-9][0-9,]+)', t)
@@ -2294,7 +2313,8 @@ def get_mezzanine_data(isin, existing_row):
             events, caps = hist
             a = apply_adjustments(xrc_price, rfxg_floor, dart_data.get('rfxg_none', False), events, caps,
                                   TODAY, dart_data.get('init_price', ''), issu_dt)
-            adj.update(notes=a['notes'], checks=a['checks'], capital=a['capital'], n=len(events))
+            adj.update(notes=a['notes'], checks=a['checks'], capital=a['capital'], n=len(events),
+                       last_date=a.get('last_date', ''))
             if (a['price'], a['floor']) != (xrc_price, rfxg_floor) or events:
                 print(f"  🔧 가액조정 공시 {len(events)}건 → 행사가 {xrc_price or '?'}→{a['price']}, "
                       f"플로어 {rfxg_floor or '?'}→{a['floor']}")
@@ -2347,6 +2367,10 @@ def get_mezzanine_data(isin, existing_row):
         'rfxg_floor': rfxg_floor, 'xrc_begin': final_xrc_begin, 'xrc_end': final_xrc_end,
         'adj_notes': adj['notes'], 'adj_checks': adj['checks'], 'adj_capital': adj['capital'],
         'call_estimated': bool(dart_data.get('call_estimated')),
+        # 권리현황 카드용
+        'issue_amount': dart_data.get('issue_amount', ''), 'adj_last_date': adj.get('last_date', ''),
+        'refix_pct': _refix_pct(dart_data.get('rfxg_floor'), dart_data.get('init_price'), dart_data.get('rfxg_none')),
+        'rfxg_none': bool(dart_data.get('rfxg_none')),
         'put': final_put, 'call': final_call, 'ytc': dart_data.get('ytc', ''),
         'issuer_stock_code': issuer_stock_code, 'issuer_corp_code': issuer_corp_code,
         'target_corp_name': target_corp_name, 'target_stock_code': target_stock_code,
@@ -3027,6 +3051,9 @@ async def main():
     # ── 주식·차입매도·선물 포지션 ↔ 메자닌
     await update_hedge_sheet(merged)
 
+    # ── 월말: 권리현황 엑셀(직원 수기 카드 양식) 만들어 텔레그램으로 전송
+    await maybe_send_rights_report(merged, results)
+
     # ── 요약
     vals = list(merged.values())
     status_count = Counter(r.get('doc_status', '') for r in results.values())
@@ -3038,6 +3065,199 @@ async def main():
     for evt, cnt in event_counts.most_common():
         print(f"     - {evt}: {cnt}건")
     print(f"🔔 자본변동 감지: {sum(len(a) for a in capital_actions.values())}건")
+
+
+# ============================================================
+# [권리현황 엑셀 — 월말 자동 생성 → 텔레그램 파일 전송]
+#   직원이 손으로 만들던 '보유 채권 및 신주인수권증권 권리현황' 카드 양식 그대로.
+#   발행조건·일정·행사가는 시트/공시에서, 보유고객·주간사·특이사항 같은 수기 칸은
+#   '권리현황_메모'(채권별) · '권리현황_청구'(머리말 청구현황) · '권리현황_기타'(펀드 밖 채권·우선주·비상장) 탭에서 읽는다.
+#   보유고객 등 개인정보가 들어가므로 파일은 텔레그램으로만 보내고 레포·로그에는 남기지 않는다.
+# ============================================================
+TG_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '').strip()
+TG_CHAT = os.environ.get('TELEGRAM_CHAT_ID', '').strip()
+RIGHTS_FORCE = os.environ.get('RIGHTS_REPORT', '').strip().lower() in ('1', 'true', 'yes')
+RIGHTS_MARK_LABEL, RIGHTS_MARK_RANGE = '마지막 자동발송', 'L1:L2'
+MEZZ_TYPES = ('CB', 'EB', 'BW')
+
+
+def _month_end(d):
+    return (d.replace(day=1) + relativedelta(months=1)) - timedelta(days=1)
+
+
+def rights_report_base(now, last_sent):
+    """보낼 때가 됐으면 기준일('YYYY-MM-DD'), 아니면 None.
+    말일 16시(KST) 이후 첫 실행 → 오늘 기준. 말일에 못 보냈으면 다음 달 1~5일에 지난달 말일 기준으로 보낸다."""
+    today = now.date()
+    if today == _month_end(today) and now.hour >= 16:
+        base = today
+    elif today.day <= 5:
+        base = today.replace(day=1) - timedelta(days=1)
+    else:
+        return None
+    base = base.strftime('%Y-%m-%d')
+    return base if str(last_sent or '').strip() < base else None
+
+
+def send_telegram_document(path, filename, caption):
+    """파일 전송. 실패해도 예외 내용(주소에 토큰이 들어 있음)은 찍지 않는다."""
+    chats = [c.strip() for c in TG_CHAT.split(',') if c.strip()]
+    if not (TG_TOKEN and chats):
+        print("  ⚠ 텔레그램 설정(TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID) 없음 → 파일 전송 생략")
+        return False
+    ok = True
+    for chat in chats:
+        try:
+            with open(path, 'rb') as f:
+                resp = requests.post(
+                    f"https://api.telegram.org/bot{TG_TOKEN}/sendDocument",
+                    data={'chat_id': chat, 'caption': caption},
+                    files={'document': (filename, f,
+                                        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')},
+                    timeout=90)
+            if resp.status_code != 200:
+                print(f"  ⚠ 텔레그램 파일 전송 실패 (HTTP {resp.status_code})")
+                ok = False
+        except Exception as e:
+            print(f"  ⚠ 텔레그램 파일 전송 오류 ({type(e).__name__})")
+            ok = False
+    return ok
+
+
+def _tab_records(title, header, create=True):
+    """탭 → (워크시트, 줄 dict 목록). 없으면 머리글만 있는 탭을 만든다."""
+    try:
+        ws = sh.worksheet(title)
+    except Exception:
+        if not create:
+            return None, []
+        ws = sh.add_worksheet(title=title, rows=200, cols=max(len(header), 12))
+        ws.update([header], range_name=f'A1:{_col_letter(len(header))}1')
+        try:
+            ws.format(f'A1:{_col_letter(len(header))}1', {
+                'textFormat': {'bold': True}, 'horizontalAlignment': 'CENTER', 'wrapStrategy': 'WRAP',
+                'backgroundColor': {'red': 0.85, 'green': 0.9, 'blue': 0.95}})
+            ws.freeze(rows=1)
+        except Exception:
+            pass
+        return ws, []
+    values = ws.get_all_values()
+    if not values:
+        return ws, []
+    head = [h.strip() for h in values[0]]
+    recs = []
+    for i, row in enumerate(values[1:], start=2):
+        rec = {h: (row[j].strip() if j < len(row) else '') for j, h in enumerate(head) if h}
+        if any(rec.get(h) for h in header[1:]):
+            rec['_row'] = i
+            recs.append(rec)
+    return ws, recs
+
+
+def _col_letter(n):
+    s = ''
+    while n:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def _order_key(rec, i):
+    try:
+        return (0, float(str(rec.get('순서', '')).replace(',', '')), i)
+    except Exception:
+        return (1, 0, i)
+
+
+def _next_refix_date(v, r, base):
+    """다음 리픽싱 예정일 (주기·플로어가 있고 아직 플로어 위일 때만)"""
+    cyc = r.get('refix_cycle_months')
+    floor, price = _adj_n(v.get(9)), _adj_n(v.get(8))
+    if not cyc or r.get('rfxg_none') or not floor or not price or price <= floor:
+        return ''
+    end = v.get(11) if _is_date(v.get(11)) else (v.get(5) or '')
+    for e in calculate_refix_schedule(v.get(4) or '', v.get(5) or '', cyc):
+        if e['date'] > base and (not end or e['date'] <= end):
+            return e['date']
+    return ''
+
+
+async def maybe_send_rights_report(merged, results):
+    try:
+        try:
+            mark = sh.worksheet(rights_report.SHEET_MEMO).acell('L2').value or ''
+        except Exception:
+            mark = ''
+        base = TODAY if RIGHTS_FORCE else rights_report_base(now_kst(), mark)
+        if not base:
+            return
+        memo_ws, memo = _tab_records(rights_report.SHEET_MEMO, rights_report.MEMO_HEADER)
+        print(f"\n📑 권리현황 엑셀 만들기 (기준일 {base}{', 수동 샘플' if RIGHTS_FORCE else ''})...")
+        _, claims = _tab_records(rights_report.SHEET_CLAIMS, rights_report.CLAIMS_HEADER)
+        _, others = _tab_records(rights_report.SHEET_OTHERS, rights_report.OTHERS_HEADER)
+
+        mezz = {isin: v for isin, v in merged.items() if str(v.get(3, '')).strip().upper() in MEZZ_TYPES}
+        known = {str(m.get('ISIN', '')).strip().upper() for m in memo}
+        # 새로 편입된 메자닌 → 메모 탭 맨 아래에 줄 추가 (수기 칸은 비워 둠)
+        new_rows, nxt = [], max([_order_key(m, 0)[1] for m in memo if _order_key(m, 0)[0] == 0] or [0])
+        for isin, v in mezz.items():
+            r = results.get(isin) or {}
+            if isin.upper() in known or str(r.get('lookup_isin', '')).upper() in known:
+                continue
+            nxt += 1
+            row = [f'{nxt:g}', isin, f"{v.get(0, '')} {v.get(2, '')}{v.get(3, '')}".strip(), '', '',
+                   rights_report.eok(r.get('issue_amount') or ''), '', '', '', '']
+            new_rows.append(row)
+            memo.append(dict(zip(rights_report.MEMO_HEADER, row)))
+        if new_rows:
+            start = max([m.get('_row', 1) for m in memo] + [1]) + 1
+            if memo_ws.row_count < start + len(new_rows):
+                memo_ws.add_rows(start + len(new_rows) + 20 - memo_ws.row_count)
+            memo_ws.update(new_rows, range_name=f'A{start}:J{start + len(new_rows) - 1}', value_input_option='RAW')
+            for k, m in enumerate(memo[-len(new_rows):]):
+                m['_row'] = start + k
+            print(f"  ➕ 메모 탭에 새 종목 {len(new_rows)}개 추가 (보유고객·주간사 등은 직접 채우기)")
+
+        _, face, _ = hedge.parse_positions(HOLD_RECORDS, {}) if HOLD_RECORDS else ({}, {}, '')
+        cards, gone = [], 0
+        for i, m in sorted(enumerate(memo), key=lambda t: _order_key(t[1], t[0])):
+            isin = str(m.get('ISIN', '')).strip().upper()
+            v = mezz.get(isin) or next((mv for k, mv in mezz.items()
+                                        if str((results.get(k) or {}).get('lookup_isin', '')).upper() == isin), None)
+            if v is None:
+                gone += 1
+                continue
+            r = dict(results.get(isin) or {})
+            r['next_refix_date'] = _next_refix_date(v, r, base)
+            fund_face = face.get(isin) or face.get(str(r.get('lookup_isin', '')).upper()) or 0.0
+            cards.append(rights_report.bond_card(v, r, m, base, fund_face))
+
+        path = os.path.join('/tmp', f'rights_{base.replace("-", "")}.xlsx')
+        cnt = rights_report.build_report(path, base, cards, claims, others)
+        if RIGHTS_FORCE:
+            fname = f"샘플_채권권리현황_{base.replace('-', '')}.xlsx"
+            caption = f"📑 권리현황 샘플 ({rights_report.dot(base)} 기준, 수동 실행)"
+        else:
+            fname = f"{int(base[5:7])}월말_채권권리현황.xlsx"
+            caption = f"📑 {int(base[5:7])}월말 채권 권리현황 ({rights_report.dot(base)} 기준)"
+        caption += (f"\n채권 {cnt['bond'] + cnt['other_bond']}장 · 우선주 {cnt['pref']}장 · 비상장 {cnt['unlisted']}장"
+                    f" · 청구현황 {cnt['claims']}건")
+        if new_rows:
+            caption += f"\n새 종목 {len(new_rows)}개는 '권리현황_메모' 탭에서 보유고객·주간사를 채워 주세요"
+        sent = send_telegram_document(path, fname, caption)
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+        print(f"  {'✅ 전송' if sent else '⚠ 전송 실패'}: 채권 {cnt['bond']}+{cnt['other_bond']}장, 우선주 {cnt['pref']}장, "
+              f"비상장 {cnt['unlisted']}장, 청구 {cnt['claims']}건 (메모에 있으나 보유 안 함 {gone}개)")
+        if sent and not RIGHTS_FORCE:
+            memo_ws.update([[RIGHTS_MARK_LABEL], [base]], range_name=RIGHTS_MARK_RANGE, value_input_option='RAW')
+    except Exception as e:
+        import traceback
+        tb = traceback.extract_tb(e.__traceback__)
+        where = f"{os.path.basename(tb[-1].filename)}:{tb[-1].lineno}" if tb else ''
+        print(f"  ⚠ 권리현황 엑셀 만들기 실패 ({type(e).__name__} {where}) → 다음 실행 때 다시 시도")
 
 
 async def update_hedge_sheet(merged):
