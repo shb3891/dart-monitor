@@ -1,5 +1,5 @@
 """
-update_holdings.py - 보유내역 자동 업데이트 (v3.0)
+update_holdings.py - 보유내역 자동 업데이트 (v3.1)
 ─────────────────────────────────────────────────────────────
 - holdings/ 폴더에서 파일명 날짜(YYMMDD)가 가장 최근인 xlsx 사용
 - 종목코드(ISIN) 기준으로 포트폴리오 시트의 취득가·시가평가액·수익률·최근업데이트 갱신
@@ -18,6 +18,8 @@ v3.0 변경점 (2026-12)
  5) [삭제 안전] 행을 지우기 직전에 종목코드를 다시 확인해, 다른 행을 지우는 일이 없게 한다.
  6) [이력] 변동이력·종료종목 탭은 맨 위(2행)에 끼워 넣는다 (500행 제한·전체 지우기 없음).
  7) [변동 비교] 시트 취득가와 보유내역 취득가를 비교 (예전: 취득가 vs 액면 → 매번 '큰 변동' 오탐).
+
+v3.1 (2026-12-11): 펀드 전체 보유내역 파일(자산·종류 열 있음)이면 사모회사채·CB/EB/BW 줄만 쓴다.
 ─────────────────────────────────────────────────────────────
 """
 
@@ -144,6 +146,18 @@ def parse_holdings_xlsx(filepath):
     df = df[df['종목코드'].notna()].copy()
     df['종목코드'] = df['종목코드'].astype(str).str.strip()
     df = df[df['종목코드'].str.startswith('KR')]
+    if '자산' in df.columns:
+        # 펀드 전체 보유내역(주식·선물·REPO·MMF·예금·공모사채 포함)이면 메자닌 채권 줄만 쓴다.
+        # 주식·차입매도·선물 줄은 main.py가 '주식·헤지현황' 탭에 따로 정리한다.
+        is_bond = df['자산'].astype(str).str.strip().eq('채권')
+        kind = df['종류'].astype(str).str.strip() if '종류' in df.columns else ''
+        mezz = df['종목명'].astype(str).str.contains(r'\d+\s*(?:CB|EB|BW)', regex=True)
+        keep = is_bond & ((kind == '사모회사채') | mezz) if '종류' in df.columns else is_bond
+        dropped = df[~keep]
+        if len(dropped):
+            print(f"  ℹ 메자닌 채권이 아닌 줄 {len(dropped)}개 제외: "
+                  + ', '.join(sorted(set(dropped['자산'].astype(str) + '/' + dropped.get('종류', '').astype(str)))))
+        df = df[keep]
     print(f"  📋 총 {len(df)}행 (ISIN 유효)")
 
     def col_sum(group, col):

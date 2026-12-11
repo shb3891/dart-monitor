@@ -5,6 +5,7 @@ name: Update Holdings
 # - 끝나면 Hourly Dart Monitor를 한 번 실행시켜 신규 종목의 발행조건을 바로 채운다
 on:
   push:
+    branches: [main]    # 작업 브랜치에 올린 파일로 시트를 고치지 않도록 main만
     paths:
       - 'holdings/**.xlsx'
       - 'holdings/**.xls'

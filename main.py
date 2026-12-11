@@ -1,6 +1,10 @@
 """
-dart-monitor main.py (v3.1)
+dart-monitor main.py (v3.2)
 ─────────────────────────────────────────────────────────────
+v3.2 변경점 (2026-12-11)
+ 1) [주식·헤지] 최신 보유내역의 주식·차입매도·주식선물 줄 → '주식·헤지현황' 탭 (hedge.py).
+ 2) [사명 변경] '별칭사전' 탭을 읽어 DART 회사명 찾기에 구·현 사명을 모두 쓰고, 상호변경안내 공시·시트 이름 변경을
+    자동 등록한다.
 v3.1 변경점 (2026-12-11)
  1) [가액조정] 발행일 이후 '전환가액/교환가액/행사가액의 조정' 공시를 모두 읽어 회차별 조정 이력을 만든다.
     - SEIBRO 행사가액이 옛 값이면(공시 후 미갱신) 최신 공시값으로 바꾸고 Y열에 '참고'로 남긴다.
@@ -71,6 +75,8 @@ from collections import defaultdict, Counter
 from datetime import datetime, timedelta, timezone
 from dateutil.relativedelta import relativedelta
 from google.oauth2.service_account import Credentials
+
+import hedge
 
 
 # ============================================================
@@ -1010,9 +1016,9 @@ def save_adjust_cache():
         print(f"  ⚠ 가액조정 캐시 저장 실패: {e}")
 
 
-def dart_list_since(corp_code, bgn_de, max_pages=6):
-    """발행사의 bgn_de 이후 전체 공시 목록(최신순). 실패면 None."""
-    key = (corp_code, bgn_de)
+def dart_list_since(corp_code, bgn_de, max_pages=6, pblntf_ty=''):
+    """발행사의 bgn_de 이후 전체 공시 목록(최신순). 실패면 None. pblntf_ty='I' 면 거래소 공시만."""
+    key = (corp_code, bgn_de, pblntf_ty)
     with _ADJ_LOCK:
         if key in _ADJ_LIST:
             return _ADJ_LIST[key]
@@ -1021,6 +1027,7 @@ def dart_list_since(corp_code, bgn_de, max_pages=6):
         r = http_get_retry(f"{DART_BASE}/list.json", params={
             'crtfc_key': DART_KEY, 'corp_code': corp_code, 'bgn_de': bgn_de,
             'end_de': now_kst().strftime('%Y%m%d'), 'page_no': page, 'page_count': 100,
+            **({'pblntf_ty': pblntf_ty} if pblntf_ty else {}),
         }, timeout=15, kind='dart')
         if r is None:
             return None
@@ -1048,6 +1055,7 @@ def fetch_adjust_history(corp_code, issu_dt, hosu, init_price=''):
     items = dart_list_since(corp_code, issu_dt.replace('-', ''))
     if items is None:
         return None
+    note_rename_items(items)
     docs, caps = [], set()
     for it in items:
         nm = it.get('report_nm', '')
@@ -1837,6 +1845,7 @@ def parse_exercise_info(isin):
 # ============================================================
 HOLDINGS_DIR = os.environ.get('HOLDINGS_DIR', 'holdings')
 HOLD_REF = {}
+HOLD_RECORDS = []      # 최신 보유내역 전체 줄 (주식·차입매도·선물 → 주식·헤지현황 탭)
 
 
 def load_holdings_reference():
@@ -1844,6 +1853,7 @@ def load_holdings_reference():
     종목코드와 예탁원종목코드 둘 다로 찾을 수 있게 한다. 실패해도 조용히 빈 사전."""
     import glob
     HOLD_REF.clear()
+    HOLD_RECORDS.clear()
     try:
         import pandas as pd
         files = [f for p_ in ('*.xlsx', '*.xls') for f in glob.glob(os.path.join(HOLDINGS_DIR, p_))
@@ -1854,7 +1864,10 @@ def load_holdings_reference():
                          if re.match(r'(\d{6})', os.path.basename(f)) else -1)
         latest = max(files, key=key)
         df = pd.read_excel(latest)
+        HOLD_RECORDS.extend(df.to_dict('records'))
         for _, row in df.iterrows():
+            if '자산' in df.columns and str(row.get('자산', '') or '').strip() not in ('채권', ''):
+                continue    # 주식·선물·현금 줄은 채권 참고값에서 뺀다
             name = str(row.get('종목명', '') or '')
             m = re.search(r'(\d+)\s*(CB|EB|BW)', name)
             def d(v):
@@ -1878,6 +1891,169 @@ def holdings_ref(isin, lookup=''):
 
 def _is_date(s):
     return bool(re.fullmatch(r'\d{4}-\d{2}-\d{2}', str(s or '')))
+
+
+# ============================================================
+# [사명 변경·표기 차이 — 별칭사전 탭]
+# ============================================================
+# A: 원본표기·구 사명, B: DART표기·현 사명. 봇 검색과 DART 회사명 찾기가 양쪽 이름을 다 알아보게 한다.
+# 새 별칭은 ① 상호변경안내 공시 ② 시트 종목명·교환대상 회사명이 바뀌었는데 주식코드는 그대로인 경우
+# ③ 아래 KNOWN_RENAMES 에서 자동으로 추가한다(이미 있는 쌍은 건너뜀).
+KNOWN_RENAMES = [
+    ('탑코', '엔키홀딩스', '수동', '비상장 EB 발행사 사명변경 (2EB)'),
+    ('탑코미디어', '엔키AX', '수동', '사명변경 (탑코 2EB 교환대상)'),
+]
+ALIAS_PAIRS = []
+NEW_ALIASES = []
+RENAME_DOCS = {}      # 접수번호 → (접수일, 회사명) : 상호변경안내 공시
+_ALIAS_LOCK = threading.Lock()
+
+
+def _norm_name(name):
+    return re.sub(r'\s+|\(주\)|㈜|주식회사|\(유\)', '', str(name or '')).upper()
+
+
+def load_aliases():
+    ALIAS_PAIRS.clear()
+    try:
+        vals = sh.worksheet(SHEET_ALIAS).get_all_values()[1:]
+    except Exception:
+        vals = []
+    for r in vals:
+        r = list(r) + ['', '']
+        if r[0].strip() and r[1].strip():
+            ALIAS_PAIRS.append((r[0].strip(), r[1].strip()))
+    for a, b, *_ in KNOWN_RENAMES:
+        add_alias(a, b, *_)
+    print(f"  🔁 별칭사전 {len(ALIAS_PAIRS)}쌍")
+
+
+def add_alias(old, new, method='자동', note=''):
+    old, new = str(old or '').strip(), str(new or '').strip()
+    if not old or not new or _norm_name(old) == _norm_name(new):
+        return False
+    with _ALIAS_LOCK:
+        key = {_norm_name(old), _norm_name(new)}
+        if any({_norm_name(a), _norm_name(b)} == key for a, b in ALIAS_PAIRS):
+            return False
+        ALIAS_PAIRS.append((old, new))
+        NEW_ALIASES.append([old, new, method, note])
+    return True
+
+
+def name_variants(name):
+    """별칭사전으로 이어진 모든 이름 (구 사명·현 사명·다른 표기). 자기 자신 포함."""
+    group, names = {_norm_name(name)}, {str(name or '').strip()}
+    changed = True
+    while changed:
+        changed = False
+        for a, b in ALIAS_PAIRS:
+            na, nb = _norm_name(a), _norm_name(b)
+            if (na in group) != (nb in group):
+                group |= {na, nb}
+                names |= {a, b}
+                changed = True
+    return [n for n in names if n]
+
+
+def _corp_clean(n):
+    n = re.sub(r'주식회사|\(주\)|㈜|유한회사', '', n or '')
+    return re.sub(r'\s+', '', n).strip(' -:：.')
+
+
+def parse_rename_doc(text):
+    """상호변경안내 공시 → 이름 쌍 목록 [(이전, 이후), …]. 서식:
+    '탑코미디어/상호변경안내/… 1. 변경내용 가. 변경전 국문 주식회사 탑코미디어 영문 … 나. 변경후 국문 주식회사
+     엔키에이엑스(엔키AX) 영문 … 2. 변경사유 … 상호 약명(종목명)을 … 국문 : 엔키AX'"""
+    t = re.sub(r'\s+', ' ', text or '')
+    m = re.search(r'변경\s*전\s*국문\s*(.+?)\s*영문.*?변경\s*후\s*국문\s*(.+?)\s*(?:영문|2\s*\.\s*변경)', t)
+    if not m:
+        return []
+    old_full, new_raw = _corp_clean(m.group(1)), m.group(2)
+    paren = re.search(r'\(([^)]+)\)', new_raw)
+    new_full = _corp_clean(re.sub(r'\([^)]*\)', '', new_raw))
+    pairs = [(old_full, new_full)]
+    if paren and _corp_clean(paren.group(1)) not in ('', new_full):
+        pairs.append((new_full, _corp_clean(paren.group(1))))
+    ab = re.search(r'약명\s*\(?\s*종목명\s*\)?.{0,60}?국문\s*[:：]\s*([^\s.]+)', t)
+    if ab and _corp_clean(ab.group(1)) not in ('', new_full):
+        pairs.append((new_full, _corp_clean(ab.group(1))))
+    hd = re.match(r'\s*(?:\d{8}\s+\S+\s+\S+\s+)?(\S+?)/상호변경안내/', t)
+    if hd and _corp_clean(hd.group(1)) not in ('', old_full):
+        pairs.append((_corp_clean(hd.group(1)), old_full))     # 변경 전 종목 약명
+    return list(dict.fromkeys((a, b) for a, b in pairs
+                              if a and b and a != b and 2 <= len(a) <= 30 and 2 <= len(b) <= 30))
+
+
+def note_rename_items(items):
+    """공시 목록에서 상호변경안내를 모아 둔다 (본문은 실행 끝에 한 번에 읽음)."""
+    for it in items or []:
+        if '상호변경' in it.get('report_nm', '') and '[첨부' not in it.get('report_nm', ''):
+            with _ALIAS_LOCK:
+                RENAME_DOCS[it.get('rcept_no', '')] = (it.get('rcept_dt', ''), it.get('corp_name', ''))
+
+
+def scan_rename_history(corp_codes):
+    """회사마다 한 번만: 2015년 이후 거래소 공시에서 상호변경안내를 찾는다 (결과는 adjust_cache에 기록)."""
+    todo = []
+    for cc in sorted({c for c in corp_codes if c}):
+        with _ADJ_LOCK:
+            done = _ADJ_CACHE.get(f"{ADJ_PARSER_VER}:renscan1:{cc}")
+        if not done:
+            todo.append(cc)
+    if not todo:
+        return
+
+    def one(cc):
+        items = dart_list_since(cc, '20150101', max_pages=10, pblntf_ty='I')
+        if items is not None:
+            note_rename_items(items)
+            with _ADJ_LOCK:
+                _ADJ_CACHE[f"{ADJ_PARSER_VER}:renscan1:{cc}"] = TODAY
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        list(pool.map(one, todo))
+    print(f"  🔎 사명 변경 이력 첫 확인: {len(todo)}개 회사")
+
+
+def collect_dart_renames():
+    n, latest = 0, {}
+    for rno, (rdt, corp) in sorted(RENAME_DOCS.items()):
+        ck = f"{ADJ_PARSER_VER}:name2:{rno}"
+        with _ADJ_LOCK:
+            pairs = _ADJ_CACHE.get(ck)
+        if pairs is None:
+            pairs = [list(x) for x in parse_rename_doc(_fetch_document_text(rno))]
+            with _ADJ_LOCK:
+                _ADJ_CACHE[ck] = pairs
+        for a, b in pairs:
+            if add_alias(a, b, '자동(상호변경 공시)', f"{rdt[:4]}-{rdt[4:6]}-{rdt[6:]} {corp} {rno}"):
+                n += 1
+                print(f"  🔁 상호변경 공시: {a} → {b} ({corp}, {rdt})")
+        latest[corp] = max(latest.get(corp, ('', '')), (rdt, pairs[0][1] if pairs else ''))
+    for corp, (rdt, full) in latest.items():
+        # 가장 최근 변경 후 정식 상호 ↔ DART 종목 약명 (예: 에프에스엔 ↔ FSN, 피에스일렉트로닉스 ↔ PS일렉트로닉스)
+        if full and corp and add_alias(full, corp, '자동(상호변경 공시)', f"정식 상호 ↔ 종목 약명 ({rdt})"):
+            n += 1
+    return n
+
+
+def save_new_aliases():
+    if not NEW_ALIASES:
+        return
+    try:
+        try:
+            ws = sh.worksheet(SHEET_ALIAS)
+        except Exception:
+            ws = sh.add_worksheet(title=SHEET_ALIAS, rows=200, cols=4)
+        ws.update([['원본표기·구 사명', 'DART표기·현 사명', '등록방법', '비고']], range_name='A1:D1')
+        n = len(ws.col_values(1))
+        rows = list(NEW_ALIASES)
+        if ws.row_count < n + len(rows) + 1:
+            ws.add_rows(n + len(rows) - ws.row_count + 50)
+        ws.update(rows, range_name=f'A{n + 1}:D{n + len(rows)}')
+        print(f"  ✅ 별칭사전에 {len(rows)}쌍 추가: " + ', '.join(f"{a}→{b}" for a, b, *_ in rows))
+    except Exception as e:
+        print(f"  ⚠ 별칭사전 저장 실패: {e}")
 
 
 MANUAL_TERMS_FILE = os.environ.get('MANUAL_TERMS_FILE', 'manual_terms.json')
@@ -1978,10 +2154,12 @@ def get_mezzanine_data(isin, existing_row):
         print(" [발행사 stock_code 추출 실패]")
     if not issuer_corp_code:
         # 비상장·코넥스 등 주식코드로 못 찾으면 시트의 회사명으로 DART 기업코드를 찾는다 (정확히 같은 이름만)
-        nm = re.sub(r'\(.*?\)|\d+\s*(CB|EB|BW).*$', '', _cell(existing_row, 0)).strip()
-        if nm and DART_NAME_DICT.get(nm):
-            issuer_corp_code, issuer_corp_name = DART_NAME_DICT[nm], nm
-            print(f"  ↳ 회사명 '{nm}'으로 DART 기업코드 찾음: {issuer_corp_code}")
+        nm0 = re.sub(r'\(.*?\)|\d+\s*(CB|EB|BW).*$', '', _cell(existing_row, 0)).strip()
+        for nm in ([nm0] + [x for x in name_variants(nm0) if x != nm0]) if nm0 else []:
+            if DART_NAME_DICT.get(nm):      # 구 사명·현 사명 어느 쪽이든 (별칭사전)
+                issuer_corp_code, issuer_corp_name = DART_NAME_DICT[nm], nm
+                print(f"  ↳ 회사명 '{nm}'으로 DART 기업코드 찾음: {issuer_corp_code}")
+                break
 
     ref = holdings_ref(isin, lookup)
     basic_source = 'seibro' if basic else ''
@@ -2093,6 +2271,12 @@ def get_mezzanine_data(isin, existing_row):
         final_call['call_begin'], final_call['call_end'] = final_call['call_end'], final_call['call_begin']
     if _is_date(final_xrc_begin) and _is_date(final_xrc_end) and final_xrc_begin > final_xrc_end:
         final_xrc_begin, final_xrc_end = final_xrc_end, final_xrc_begin
+
+    if API_DART and target_stock_code and DART_CORP_DICT.get(target_stock_code) and _is_date(issu_dt):
+        try:    # 교환대상 회사의 상호변경 공시도 별칭사전에 (예: 탑코미디어 → 엔키AX)
+            note_rename_items(dart_list_since(DART_CORP_DICT[target_stock_code], issu_dt.replace('-', '')))
+        except Exception:
+            pass
 
     result = {
         'isin': isin, 'lookup_isin': lookup, 'basic_ok': bool(basic), 'basic_source': basic_source,
@@ -2587,6 +2771,7 @@ async def main():
     load_holdings_reference()
     load_manual_terms()
     load_adjust_cache()
+    load_aliases()
 
     print("📋 포트폴리오 시트 읽는 중...")
     all_values = worksheet.get_all_values()
@@ -2708,6 +2893,14 @@ async def main():
                 formats.append({'range': f'Q{rn}', 'format': {'backgroundColor': COLOR_FALLBACK}})
             for i, o, nv in _row_changes(v, cur_row):
                 change_log.append(f"  행{rn} {v[0] or isin} {COL_NAMES[i]}: '{o}' → '{nv}'")
+            # 주식코드는 그대로인데 이름만 바뀜 = 사명 변경 → 별칭사전에 구 사명 등록
+            for ni, ci in ((0, 20), (21, 22)):
+                o_name, o_code = _cell(cur_row, ni), _cell(cur_row, ci)
+                if (not r.get('_error') and o_name and v[ni] and o_code and o_code == v[ci]
+                        and _norm_name(o_name) != _norm_name(v[ni])):
+                    add_alias(re.sub(r'\s*\d+\s*(CB|EB|BW).*$', '', o_name),
+                              re.sub(r'\s*\d+\s*(CB|EB|BW).*$', '', v[ni]),
+                              '자동(시트 사명변경)', f"{TODAY} {isin}")
         merged[isin] = v
 
     print(f"  → 쓰기 구간 {len(write_data)}개, 값 변경 {len(change_log)}칸")
@@ -2756,6 +2949,21 @@ async def main():
 
     await update_stock_code_sheet(merged)
 
+    # ── 사명 변경: 상호변경안내 공시 → 별칭사전
+    print("\n🔁 사명 변경 확인 중...")
+    corps = {r.get('issuer_corp_code') for r in results.values()}
+    corps |= {DART_CORP_DICT.get(v.get(22) or '') for v in merged.values()}
+    corps |= {DART_CORP_DICT.get(hedge.stock_code(x.get('종목코드'))) for x in HOLD_RECORDS
+              if str(x.get('자산', '')).strip() == '주식'}
+    if API_DART:
+        scan_rename_history(corps)
+    collect_dart_renames()
+    save_new_aliases()
+    save_adjust_cache()
+
+    # ── 주식·차입매도·선물 포지션 ↔ 메자닌
+    await update_hedge_sheet(merged)
+
     # ── 요약
     vals = list(merged.values())
     status_count = Counter(r.get('doc_status', '') for r in results.values())
@@ -2767,6 +2975,71 @@ async def main():
     for evt, cnt in event_counts.most_common():
         print(f"     - {evt}: {cnt}건")
     print(f"🔔 자본변동 감지: {sum(len(a) for a in capital_actions.values())}건")
+
+
+async def update_hedge_sheet(merged):
+    """최신 보유내역의 주식·차입매도·주식선물 줄을 메자닌과 묶어 '주식·헤지현황' 탭에 쓴다.
+    보유내역 기준일이 바뀌면 이전 스냅샷과 수량 차이를 '주식·헤지_변동이력' 탭 맨 위에 남긴다."""
+    if not HOLD_RECORDS:
+        return
+    name_to_code = {}
+    for v in merged.values():
+        for ni, ci in ((0, 20), (21, 22)):
+            if v.get(ci):
+                for nm in name_variants(re.sub(r'\s*\d+\s*(CB|EB|BW).*$', '', v.get(ni) or '')):
+                    name_to_code.setdefault(hedge._norm(nm), v[ci])
+    eq, face, base = hedge.parse_positions(HOLD_RECORDS, name_to_code)
+    if not eq:
+        print("\n📦 보유내역에 주식·차입매도·선물 줄이 없음 → 주식·헤지현황 그대로 둠")
+        return
+    print(f"\n📦 주식·헤지현황 업데이트 (보유내역 기준일 {base}, 주식 포지션 {len(eq)}종목)...")
+    sheet_rows = [[v.get(0, ''), isin] + [v.get(i, '') for i in range(2, 23)] for isin, v in merged.items()]
+    try:
+        closed = sh.worksheet('종료종목').get_all_values()[1:]
+    except Exception:
+        closed = []
+    rows = hedge.build_hedge_rows(eq, face, sheet_rows, closed, base, TODAY)
+    total = hedge.summary_row(rows, base)
+    try:
+        ws = sh.worksheet(hedge.SHEET_HEDGE)
+        prev = ws.get_all_values()
+    except Exception:
+        ws = sh.add_worksheet(title=hedge.SHEET_HEDGE, rows=max(100, len(rows) + 20), cols=len(hedge.HEDGE_HEADER))
+        prev = []
+    prev_date = prev[1][0] if len(prev) > 1 and prev[1] else ''
+    if prev_date and prev_date != base:
+        diff = hedge.diff_rows(prev[1:], rows, base, prev_date)
+        if diff:
+            try:
+                try:
+                    wh = sh.worksheet(hedge.SHEET_HEDGE_HISTORY)
+                except Exception:
+                    wh = sh.add_worksheet(title=hedge.SHEET_HEDGE_HISTORY, rows=500,
+                                          cols=len(hedge.HISTORY_HEADER))
+                    wh.update([hedge.HISTORY_HEADER], range_name='A1:H1')
+                    wh.format('A1:H1', {'textFormat': {'bold': True}, 'horizontalAlignment': 'CENTER',
+                                        'backgroundColor': {'red': 0.85, 'green': 0.9, 'blue': 0.95}})
+                wh.insert_rows(diff, row=2, value_input_option='RAW')
+                print(f"  📝 변동이력 {len(diff)}건 ({prev_date} → {base})")
+            except Exception as e:
+                print(f"  ⚠ 주식·헤지 변동이력 기록 실패: {e}")
+    values = [hedge.HEDGE_HEADER] + rows + [total]
+    if ws.row_count < len(values) + 5:
+        ws.add_rows(len(values) + 20 - ws.row_count)
+    if ws.col_count < len(hedge.HEDGE_HEADER):
+        ws.add_cols(len(hedge.HEDGE_HEADER) - ws.col_count)
+    ws.batch_clear([f'A2:R{max(len(prev), len(values)) + 5}'])
+    ws.update(values, range_name=f'A1:R{len(values)}', value_input_option='RAW')
+    try:
+        ws.freeze(rows=1, cols=3)
+        ws.format('A1:R1', {'textFormat': {'bold': True}, 'horizontalAlignment': 'CENTER', 'wrapStrategy': 'WRAP',
+                            'backgroundColor': {'red': 0.85, 'green': 0.9, 'blue': 0.95}})
+        ws.format(f'E2:P{len(values)}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0.##'}})
+        ws.format(f'A{len(values)}:R{len(values)}', {'textFormat': {'bold': True}})
+    except Exception:
+        pass
+    n_short = sum(1 for r in rows if r[8] or r[9])
+    print(f"  ✅ {len(rows)}종목 (차입·선물 매도 {n_short}종목, 차입매도 평가 {total[14]}억, 보유주식 평가 {total[13]}억)")
 
 
 async def update_stock_code_sheet(merged):
