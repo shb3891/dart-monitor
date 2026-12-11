@@ -5,7 +5,7 @@ name: Daily Audit Check
 # - 수동 실행 가능
 on:
   schedule:
-    - cron: '0 0 * * *'  # 매일 KST 09:00
+    - cron: '23 0 * * *'  # 매일 KST 09:23 (정각은 GitHub 예약이 몰려 지연·누락이 심함)
   workflow_dispatch:
 
 jobs:

@@ -10,21 +10,35 @@ on:
       - 'holdings/**.xls'
   workflow_dispatch:
 
-# main.py와 같은 그룹: 시트를 동시에 고치지 않도록 차례로 실행
+# 시트를 동시에 고치지 않도록: 시작할 때 Hourly 갱신이 돌고 있으면 끝날 때까지 기다린다.
+# (Hourly 쪽은 이 워크플로가 돌고 있으면 건너뛴다)
+# 같은 concurrency 그룹으로 묶으면 촘촘한 예약 실행이 대기 중인 이 실행을 취소할 수 있어 그룹을 나눴다.
 concurrency:
-  group: portfolio-sheet
+  group: update-holdings
   cancel-in-progress: false
 
 permissions:
   contents: read
-  actions: write   # 끝난 뒤 Hourly Dart Monitor 실행용
+  actions: write   # Hourly 진행 확인 + 끝난 뒤 Hourly Dart Monitor 실행용
 
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
 
     steps:
+      - name: Wait for a running sheet refresh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          for i in $(seq 1 60); do
+            n=$(gh api "repos/$REPO/actions/workflows/hourly_monitor.yml/runs?status=in_progress&per_page=5" --jq '.total_count' || echo 0)
+            if [ "${n:-0}" -eq 0 ]; then echo "✅ 진행 중인 시트 갱신 없음"; exit 0; fi
+            echo "⏳ 시트 갱신이 진행 중 → 30초 대기 ($i/60)"; sleep 30
+          done
+          echo "⚠ 30분 기다려도 끝나지 않아 그대로 진행"
+
       - name: Checkout code
         uses: actions/checkout@v5
 
@@ -52,4 +66,4 @@ jobs:
         if: success()
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run hourly_monitor.yml --repo "${{ github.repository }}" --ref "${{ github.ref_name }}"
+        run: gh workflow run hourly_monitor.yml --repo "${{ github.repository }}" --ref "${{ github.ref_name }}" -f force=true
