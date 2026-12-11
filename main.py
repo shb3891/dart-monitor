@@ -3039,7 +3039,8 @@ async def update_hedge_sheet(merged):
     except Exception:
         pass
     n_short = sum(1 for r in rows if r[8] or r[9])
-    print(f"  ✅ {len(rows)}종목 (차입·선물 매도 {n_short}종목, 차입매도 평가 {total[14]}억, 보유주식 평가 {total[13]}억)")
+    # 공개 레포의 Actions 로그는 누구나 볼 수 있으므로 금액·수량은 찍지 않는다 (시트에만 기록)
+    print(f"  ✅ {len(rows)}종목 (차입·선물 매도 {n_short}종목)")
 
 
 async def update_stock_code_sheet(merged):
