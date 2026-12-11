@@ -62,6 +62,13 @@ def doc_text(spec, hosu=None):
         f" 22. 기타 투자판단에 참고할 사항{put_block}{call_block}</body></html>")
 
 
+def adjust_doc_text(hosu, pre, post, reason, date, extra=''):
+    """가액조정 공시(거래소 서식) 본문"""
+    return (f"<html><body>전환가액의 조정 1. 조정에 관한 사항 회차 상장여부 조정전 전환가액 (원) 조정후 전환가액 (원)"
+            f" {hosu} 비상장 {pre} {post} 2. 전환가능주식수 변동 3. 조정사유 {reason}"
+            f" 4. 조정근거 및 방법 {extra} 5. 조정가액 적용일 {date}</body></html>")
+
+
 def _zip(name, text):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, 'w') as z:
@@ -100,6 +107,13 @@ class World:
                 items.append({'report_nm': f"주요사항보고서({kind})", 'rcept_no': rno,
                               'rcept_dt': (dt.replace(day=1)).strftime('%Y%m%d')})
                 self.docs[rno] = None if base.get('doc_fail') else doc_text(dict(base, issu=d), hosu=h)
+        for s in specs:     # 가액조정 공시: spec['adjust'] = [(접수일, 조정전, 조정후, 사유, 적용일, 추가문구)]
+            for rdt, pre, post, reason, date, *extra in s.get('adjust', []):
+                n += 1
+                rno = f"2026{n:010d}"
+                self.lists.setdefault(s['corp_code'], []).append(
+                    {'report_nm': '전환가액의조정', 'rcept_no': rno, 'rcept_dt': rdt.replace('-', '')})
+                self.docs[rno] = adjust_doc_text(s['hosu'], pre, post, reason, date, extra[0] if extra else '')
         for corp, acts in self.capital.items():
             for a in acts:
                 n += 1

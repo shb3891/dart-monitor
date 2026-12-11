@@ -10,6 +10,7 @@
 import asyncio
 import contextlib
 import io
+import json
 import os
 import sys
 import tempfile
@@ -116,6 +117,13 @@ def build_main_case():
         base_spec('KR6666661F66', '중복산업', 7, '00000008', '666660'),
         base_spec('KR6777771G77', '수동콜', 2, '00000009', '777770'),
         base_spec('KR6999991J99', '보유참고', 4, '00000010', '999990', seibro_fail=True),   # SEIBRO 없음 → 보유내역
+        # SEIBRO는 최초가(10,000) 그대로인데, 시가하락 리픽싱(8,000) 뒤 5:1 주식병합(40,000) 공시가 있음
+        base_spec('KR6121212K12', '리픽싱전자', 9, '00000011', '121210', price='10,000', floor='7,000',
+                  adjust=[('2025-10-20', '10,000', '8,000', '시가하락에 따른 전환가액의 조정', '2025-10-18'),
+                          ('2026-03-02', '8,000', '40,000', '주식병합에 따른 전환가액 조정', '2026-03-02')]),
+        # 비상장 발행사 EB: 발행결정 공시 없음 → manual_terms.json
+        base_spec('KR6131313L13', '비상장홀딩스', 1, '00000012', '', type='EB', no_doc=True,
+                  target_code='005930', target_name='삼성전자'),
     ]
     world = World(specs)
     # 보유내역 참고 파일 (SEIBRO가 기본정보를 안 주는 종목의 대체값)
@@ -124,6 +132,17 @@ def build_main_case():
                    '발행일자': '2025-04-18', '상환일자': '2030-04-18'}]).to_excel(
         os.path.join(hd, '261208_보유메자닌.xlsx'), index=False)
     M.HOLDINGS_DIR = hd
+    mt = os.path.join(hd, 'manual_terms.json')
+    with open(mt, 'w', encoding='utf-8') as fp:
+        json.dump({'KR6131313L13': {
+            'corp_name': '새이름홀딩스', 'xrc_begin': '2026-02-26', 'xrc_end': '2030-12-26', 'coupon': '0', 'ytm': '0',
+            'no_refix': True, 'call': '-',
+            'put_schedule': [{'chasu': 1, 'from_date': '2025-11-27', 'to_date': '2025-12-29', 'pay_date': '2026-01-26',
+                              'rate': '100'},
+                             {'chasu': 2, 'from_date': '2027-11-27', 'to_date': '2027-12-28', 'pay_date': '2028-01-26',
+                              'rate': '100'}]}}, fp, ensure_ascii=False)
+    M.MANUAL_TERMS_FILE = mt
+    M.ADJ_CACHE_FILE = os.path.join(hd, 'adjust_cache.json')
     values = [HEADER,
               row(name='가나전자', isin='KR6111111A11', hosu='3', type='CB', floor='7,000', ytp='5.5',
                   z='메모', ab='10', ac='9.5', ad='-5'),
@@ -143,6 +162,8 @@ def build_main_case():
               row(name='수동콜', isin='KR6777771G77', x='50', ab='1'),
               row(name='보유참고', isin='KR6999991J99', hosu='3', type='EB', issu='2025-11-19',
                   xpir='2030-11-19', v='남의교환대상', w='251270', ab='4'),
+              row(name='리픽싱전자', isin='KR6121212K12', ab='3'),
+              row(name='비상장홀딩스', isin='KR6131313L13', ab='3'),
               ]
     ws = FakeWorksheet('포트폴리오', values, rows=200, cols=30)
     return ws, world, tmp_isin
@@ -223,7 +244,18 @@ def test_main_full_flow():
     assert not any(r[0] == '합계' for r in ws.get_all_values())
     assert ws.get_all_values()[0][23:25] == ['CALL 비율(수동)', '자동점검']
 
+    a = find(ws, 'KR6121212K12')[0]
+    assert (a[8], a[9]) == ('40,000', '35,000'), f"가액조정 공시 반영 실패: 행사가 {a[8]} 플로어 {a[9]}"
+    assert '미갱신' in a[24] and '자본변동 추정' not in a[24], a[24]
+
+    u = find(ws, 'KR6131313L13')[0]
+    assert u[0] == '새이름홀딩스' and (u[12], u[13], u[14]) == ('2027-11-27', '2027-12-28', '2028-01-26'), u[:15]
+    assert u[16] == '-' and u[9] == u[8] and u[7] == '0', u[7:19]
+    assert 'manual_terms' in u[24] and '공시 못 찾음' not in u[24], u[24]
+
     s_rows = sched.get_all_values()[1:]
+    assert any(r[0] == 'KR6131313L13' and r[2] == '풋옵션' for r in s_rows), "수동 PUT 일정이 풋콜스케줄에 없음"
+
     kept = [r for r in s_rows if r[0] == 'KR6444441D44']
     assert kept and kept[0][3] == '1차' and kept[0][7] == '101%', "본문 실패 종목의 기존 일정이 사라짐"
     assert not any(r[0] == 'KR9999999Z99' for r in s_rows), "시트에 없는 종목 일정이 남음"
@@ -286,6 +318,45 @@ def test_helpers():
     v.update({4: '2025-01-01', 5: '2030-01-01', 12: '2027-02-01', 13: '2027-01-01', 8: '5,000', 9: '6,000'})
     errors, checks = M.check_row(v, {'basic_ok': True, 'doc_status': 'verified'})
     assert 'PUT 시작>종료' in errors and any('플로어' in c for c in checks), (errors, checks)
+    # 영업일: 2027-12-26(일) → 27일(성탄절 대체공휴일) → 28일
+    assert M.next_business_day(M.datetime(2027, 12, 26)).strftime('%Y-%m-%d') == '2027-12-28'
+    # 가액조정 공시 파싱 (안내공시 서식 + '한도 : 상향 / 하향')
+    doc = ('1. 구분 전환가액의 조정 3. 조정에 관한 사항 회차 조정전 가액(원) 조정후 가액(원) 3 10,170 9,795 '
+           '4. 전환ㆍ행사ㆍ교환가능 주식수 변동 5. 조정사유 시가하락에 따른 전환가액 조정 6. 조정근거 및 방법 '
+           '(F) 전환가액 한도 : 상향 10,170원 / 하향 : 8,645원 7. 조정가액 적용일 2026-10-26')
+    pd_ = M.parse_adjust_doc(doc)
+    assert pd_['rows'] == [['3', 10170.0, 9795.0]] and pd_['floor'] == 8645.0 and pd_['date'] == '2026-10-26', pd_
+    # 할인발행(비시가) 조정 → 플로어 같은 비율, 그 뒤 공시에 적힌 한도가 우선
+    evs = M.adjust_events_from_docs([
+        ('r1', '2026-10-16', M.parse_adjust_doc(doc.replace('10,170 9,795', '11,858 10,170').replace(
+            '시가하락에 따른 전환가액 조정', '직전 전환가액을 하회하는 전환가액으로 신규 전환사채 발행').replace(
+            '(F) 전환가액 한도 : 상향 10,170원 / 하향 : 8,645원', '').replace('2026-10-26', '2026-10-16'))),
+        ('r2', '2026-10-26', pd_)], '3', '13,950')
+    out = M.apply_adjustments('9,795', '11,858', False, evs, [], '2026-12-11', '13,950', '2024-11-08')
+    assert (out['price'], out['floor']) == ('9,795', '8,645'), out
+    # SEIBRO가 조정공시보다 늦으면 공시값, 공시 뒤 병합(조정공시 없음)이면 SEIBRO 값 + 플로어도 같은 비율
+    evs = [{'date': '2025-08-22', 'pre': 3528.0, 'post': 2586.0, 'reason': '시가하락', 'floor': None,
+            'market': True, 'rcept_no': 'w'},
+           {'date': '2026-03-23', 'pre': 2384.0, 'post': 2278.0, 'reason': '시가하락', 'floor': None,
+            'market': True, 'rcept_no': 'x'}]     # 두 공시 사이 2,586→2,384는 유상증자(공시 없음)
+    out = M.apply_adjustments('11,390', '2,470', False, evs, ['2026-07-22'], '2026-12-11', '3,528', '2025-01-22')
+    assert (out['price'], out['floor']) == ('11,390', '11,390') and out['capital'], out
+    out = M.apply_adjustments('2,384', '2,470', False, evs, [], '2026-12-11', '3,528', '2025-01-22')
+    assert out['price'] == '2,278' and '미갱신' in out['notes'][0], out
+    # 서술형 CALL
+    c1 = ('※ 발행회사의 매도청구권(Call Option) 가. 발행회사는 본 사채의 발행일로부터 12 개월이 되는 날 (2025 년 6 월 28 일 ) '
+          '부터 1 년이 되는 날 (2026 년 6 월 28 일 ) 까지 의 기간 사이의 특정일에 매도를 청구할 수 있다.')
+    assert M._call_narrative(c1)[:2] == ('2025-06-28', '2026-06-28')
+    c2 = ('나. 콜옵션(Call option)에 관한 사항 : 콜옵션 행사기간: (ㄱ) 개시일은 본건 사채 발행일로부터 1년이 되는 날, '
+          '(ㄴ) 종료일은 본건 사채 발행일로부터 22개월이 되는 날의 일(1)영업일 전 날')
+    assert M._call_narrative(c2, '2024-04-05')[:2] == ('2025-04-05', '2026-02-04')
+    c3 = ('[중도상환청구권(Call Option)에 관한 사항] 본 사채의 발행일 이후 36 개월이 되는 날 (2027 년 7 월 5 일 ) 부터 '
+          '만기 15 일 전일 (2029 년 6 월 19 일 ) 까지의 기간 중')
+    assert M._call_narrative(c3)[:2] == ('2027-07-05', '2029-06-19')
+    sched, _, ratio, _ = M._call_all('나. 매도청구권(Call Option)에 관한 사항 전자등록총액의 100% 구분 매도청구권 통지 기간 '
+                                     '매도청구권 매매일 매매가액 상환율 1차 2026-12-24 까지 2027-02-01 107.7383% '
+                                     '(3) 대금지급')
+    assert sched and (sched[0]['from_date'], sched[0]['pay_date']) == ('2026-12-24', '2027-02-01'), sched
     print("  ✓ 헬퍼 함수")
 
 

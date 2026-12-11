@@ -1,6 +1,19 @@
 """
-dart-monitor main.py (v3.0)
+dart-monitor main.py (v3.1)
 ─────────────────────────────────────────────────────────────
+v3.1 변경점 (2026-12-11)
+ 1) [가액조정] 발행일 이후 '전환가액/교환가액/행사가액의 조정' 공시를 모두 읽어 회차별 조정 이력을 만든다.
+    - SEIBRO 행사가액이 옛 값이면(공시 후 미갱신) 최신 공시값으로 바꾸고 Y열에 '참고'로 남긴다.
+    - 주식병합·분할·무상증자·할인발행 등 비시가 조정은 플로어도 같은 비율로 조정
+      (약관: 발행 당시 가액(…이미 조정한 경우 이를 감안한 가격)의 70% 등). 공시에 한도가 적혀 있으면 그 값.
+    - 조정공시 없이 SEIBRO 값만 바뀐 경우(병합·합병 등)는 그 뒤 자본변동 공시가 있을 때 같은 비율 적용.
+    - 공시 본문은 adjust_cache.json에 보관(Actions 캐시) → 새 공시만 받는다.
+ 2) [CALL] 표가 계약서 뒤쪽에 있는 공시, '1차 날짜 까지 날짜' 표, 차수 없는 '날짜 전자등록금액의 N%' 나열,
+    '…되는 시점인 날짜', '만기 15일 전일(날짜)까지', 날짜 없이 '발행일로부터 N개월이 되는 날' 서술도 읽는다.
+ 3) [PUT] 서술형 공시로 계산한 청구 종료일이 휴일이면 다음 영업일(한국 공휴일·대체공휴일 반영).
+ 4) [수동 조건] 발행결정 공시가 없는 비상장 발행사 종목은 manual_terms.json(ISIN 기준) 값으로 빈칸을 채운다.
+ 5) [자동점검] Y열에 '참고:'(색 없음) 메모 추가. 일반사채·보유내역 대체·서술형 일정은 참고로만 표시.
+
 v3.0 변경점 (2026-12, 시트 전수점검 결과 반영)
  1) [ISIN] 예탁원 임시코드(끝자리 문자, 콜 부분행사 후 생김: KR6041961F8Z)는
     체크디지트로 원래 ISIN(KR6041961F82)을 복원해 SEIBRO·DART를 조회.
@@ -51,6 +64,7 @@ import re
 import zipfile
 import io
 import builtins
+import math
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict, Counter
@@ -80,6 +94,30 @@ def now_kst():
 
 
 TODAY = now_kst().strftime('%Y-%m-%d')
+
+try:    # 한국 공휴일(대체공휴일 포함). 패키지가 없으면 주말만 본다.
+    import holidays as _holidays
+    _KR_HOLIDAYS = _holidays.country_holidays('KR', years=range(2020, 2041))
+except Exception:
+    _KR_HOLIDAYS = None
+
+
+def is_business_day(d):
+    d = d.date() if isinstance(d, datetime) else d
+    return d.weekday() < 5 and not (_KR_HOLIDAYS is not None and d in _KR_HOLIDAYS)
+
+
+def next_business_day(d):
+    """d가 주말·공휴일이면 다음 영업일 (datetime 그대로 반환)"""
+    while not is_business_day(d):
+        d += timedelta(days=1)
+    return d
+
+
+def prev_business_day(d):
+    while not is_business_day(d):
+        d -= timedelta(days=1)
+    return d
 
 # DART 기업코드 로컬 캐시 파일 (레포에 커밋되어 재사용됨)
 CORP_CODE_CACHE = os.environ.get('CORP_CODE_CACHE', 'corp_code_cache.json')
@@ -237,9 +275,24 @@ def _load_corp_cache():
     return False
 
 
-def load_dart_corp_codes():
-    """DART 전체 기업코드 다운로드 + 캐싱. 실패 시 로컬 캐시로 폴백."""
+def _cache_age_days():
+    try:
+        with open(CORP_CODE_CACHE, 'r', encoding='utf-8') as f:
+            saved = json.load(f).get('saved_at', '')
+        return (now_kst() - datetime.strptime(saved, '%Y-%m-%d')).days
+    except Exception:
+        return None
+
+
+def load_dart_corp_codes(max_cache_days=None):
+    """DART 전체 기업코드. 최근 캐시(기본 2일 이내, GitHub Actions 캐시로 실행 간 유지)가 있으면 그걸 쓰고,
+    없거나 오래됐으면 다운로드(3.6MB — DART가 느릴 땐 3분 넘게 걸림). 다운로드 실패 시 캐시로 폴백."""
     global DART_CORP_DICT, DART_CORP_NAME_DICT, DART_NAME_DICT
+    if max_cache_days is None:
+        max_cache_days = int(os.environ.get('CORP_CACHE_MAX_DAYS', '2') or 2)
+    age = _cache_age_days()
+    if age is not None and age <= max_cache_days and _load_corp_cache():
+        return
     print("  📥 DART 기업코드 전체 다운로드 중...")
     r = http_get_retry(f"{DART_BASE}/corpCode.xml",
                        params={'crtfc_key': DART_KEY}, timeout=30, kind='dart')
@@ -731,6 +784,295 @@ def _fetch_document_text(rcept_no):
 
 
 # ============================================================
+# [v3.1 가액조정 공시 반영 — 리픽싱·주식병합·분할·무상증자·할인발행]
+# ============================================================
+# SEIBRO 행사가액은 늦게 바뀌는 일이 잦다(공시 후 몇 달째 예전 값). 반대로 주식병합·합병처럼 가액조정 공시 없이
+# 바뀌는 경우는 SEIBRO가 먼저 반영한다. 그래서
+#   ① 발행일 이후 발행사의 '전환가액의조정/교환가액의조정/행사가액의조정' 공시에서 이 회차의 조정 이력을 모은다.
+#   ② SEIBRO 값이 이력의 옛 값이면(미갱신) 최신 공시값을 쓰고, 이력에 없는 값인데 그 뒤 자본변동 공시가 있으면
+#      SEIBRO 값을 쓴다.
+#   ③ 플로어(최저조정가액)는 시가 하락·상승 조정으로는 안 바뀌고, 병합·분할·무상증자·할인발행 등으로 가액이
+#      조정되면 같은 비율로 조정된다(표준 약관: '발행 당시 전환가액(…이미 조정한 경우 이를 감안한 가격)의 70%').
+#      공시에 조정 한도가 적혀 있으면 그 값이 우선이고, 시가하락 조정이 한도에 닿았으면 그 값이 곧 한도다.
+ADJ_NUM = r'([0-9][0-9,]*(?:\.[0-9]+)?)'
+ADJ_TITLE_RE = re.compile(r'(?:전환|교환|행사)가액[가-힣ㆍ]*조정')
+ADJ_CAPITAL_RE = re.compile(r'주식병합|액면병합|주식분할|액면분할|무상증자|감자|합병|권리락|주식배당')
+ADJ_MARKET_RE = re.compile(r'시가|주가\s*(?:하락|상승)|리픽싱|하향\s*조정|상향\s*조정|평균\s*주가')
+ADJ_NONMARKET_RE = re.compile(r'병합|분할|무상|감자|합병|주식\s*배당|액면')   # '시가하락(주식병합 비율 반영)' 같은 혼합 사유
+ADJ_PARSER_VER = 'a1'
+_FLOOR_LABEL = (r'(?:최저\s*조정\s*(?:한도|가액|가격)|조정\s*최저\s*한도|최저\s*한도\s*액?'
+                r'|리픽싱\s*(?:하한|한도)\s*(?:가격|가액)?|조정\s*하한\s*(?:가격|가액)?'
+                r'|최초\s*(?:전환|교환|행사)\s*가액의\s*한도|(?<!최고)(?<!최고 )조정\s*한도)')
+ADJ_FLOOR_RE = re.compile(_FLOOR_LABEL + r'\s*(?:\([^)]{0,40}\))?\s*(?:"?\s*라\s*한다\s*\)?)?\s*[:：]?\s*'
+                          + ADJ_NUM + r'\s*원')
+ADJ_FLOOR_DOWN_RE = re.compile(r'한도\s*[:：]?\s*상향\s*[0-9,]+\s*원\s*/\s*하향\s*[:：]?\s*' + ADJ_NUM + r'\s*원')
+ADJ_FLOOR_HOSU_RE = re.compile(r'(\d{1,3})\s*회차?\s*[:：]?\s*(?:[0-9,]+\s*원\s*)?\(?\s*리픽싱\s*상한\s*[0-9,]+\s*원\s*/\s*'
+                               r'리픽싱\s*하한\s*' + ADJ_NUM)
+
+
+def _adj_n(s):
+    try:
+        return float(str(s).replace(',', ''))
+    except Exception:
+        return None
+
+
+def parse_adjust_doc(text):
+    """가액조정 공시 본문 → {'rows': [[회차, 조정전, 조정후]], 'reason', 'date', 'floor', 'floors': {회차: 한도}}"""
+    out = {'rows': [], 'reason': '', 'date': '', 'floor': None, 'floors': {}}
+    if not text:
+        return out
+    t = re.sub(r'\s+', ' ', text)
+    m = re.search(r'조정에\s*관한\s*사항\s*회차\s*(?:상장\s*여부\s*)?조정\s*전\s*[가-힣ㆍ\s]*가액\s*\(\s*원\s*\)\s*'
+                  r'조정\s*후\s*[가-힣ㆍ\s]*가액\s*\(\s*원\s*\)(.{0,800}?)'
+                  r'(?:\d\s*\.\s*[가-힣ㆍ\s]{0,20}가능|\d\s*\.\s*조정\s*사유)', t)
+    if m:
+        for r in re.finditer(r'(?:제\s*)?(\d{1,3})\s*(?:회차?)?\s*(?:비상장|상장|-)?\s*' + ADJ_NUM + r'\s+' + ADJ_NUM,
+                             m.group(1)):
+            pre, post = _adj_n(r.group(2)), _adj_n(r.group(3))
+            if pre and post and pre > 10 and post > 10:
+                out['rows'].append([str(int(r.group(1))), pre, post])
+    m = re.search(r'조정\s*사유\s*(.{2,160}?)\s*\d\s*\.\s*조정\s*근거', t)
+    if m:
+        out['reason'] = m.group(1).strip()
+    m = re.search(r'조정\s*가액\s*적용일\s*(\d{4})\s*[-.년]\s*(\d{1,2})\s*[-.월]\s*(\d{1,2})', t)
+    if m:
+        out['date'] = f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    for mm in ADJ_FLOOR_HOSU_RE.finditer(t):
+        v = _adj_n(mm.group(2))
+        if v and v > 10:
+            out['floors'][str(int(mm.group(1)))] = v      # 같은 회차가 또 나오면 뒤(조정 후) 값
+    mm = ADJ_FLOOR_DOWN_RE.search(t) or ADJ_FLOOR_RE.search(t)
+    if mm and _adj_n(mm.group(1)) and _adj_n(mm.group(1)) > 10:
+        out['floor'] = _adj_n(mm.group(1))
+    if re.search(r'조정\s*후\s*[가-힣]*가액은\s*리픽싱\s*하한', t) and out['rows']:
+        out['floor'] = out['rows'][0][2]
+    return out
+
+
+def adjust_events_from_docs(docs, hosu, init_price=''):
+    """docs: [(rcept_no, 접수일 'YYYY-MM-DD', parse_adjust_doc 결과)] → 이 회차의 조정 이력(적용일 순).
+    같은 적용일 공시가 여럿이면(정정공시) 접수번호가 큰 것. 공시 회차 번호가 SEIBRO 회차와 다르게 적힌 경우
+    (예: 사모 '제1회'), 회차가 하나뿐인 공시의 조정 전 가액이 직전 가액과 같으면 같은 사채로 본다."""
+    want = str(int(hosu)) if str(hosu).isdigit() else ''
+    if not want:
+        return []
+    cur = _adj_n(init_price)
+    by_date = {}
+    # 회차 번호로 찾을 수 있는 공시가 하나라도 있으면 번호로만 매칭(같은 최초가의 다른 회차와 섞이지 않게)
+    can_guess = not any(r[0] == want for _, _, p in docs for r in p.get('rows', []))
+    for rcept_no, rdt, p in sorted(docs, key=lambda d: ((d[2].get('date') or d[1]), d[0])):
+        allrows = p.get('rows', [])
+        rows = [r for r in allrows if r[0] == want]
+        guessed = False
+        if not rows and can_guess and cur and len(allrows) == 1 \
+                and abs(allrows[0][1] - cur) <= max(1.0, cur * 0.0006):
+            rows, guessed = allrows, True
+        if not rows:
+            continue
+        hosus = {r[0] for r in allrows}
+        floor = p.get('floors', {}).get(rows[-1][0]) or (p.get('floor') if len(hosus) == 1 else None)
+        _, pre, post = rows[-1]
+        if floor and floor > post * 1.002:
+            floor = None          # 한도가 조정 후 가액보다 높을 수 없다 → 다른 값을 읽은 것
+        date = p.get('date') or rdt
+        ev = {'date': date, 'pre': pre, 'post': post, 'reason': p.get('reason', ''), 'floor': floor,
+              'market': bool(ADJ_MARKET_RE.search(p.get('reason', ''))
+                             and not ADJ_NONMARKET_RE.search(p.get('reason', ''))),
+              'rcept_no': rcept_no, 'guessed': guessed}
+        if date not in by_date or rcept_no > by_date[date]['rcept_no']:
+            by_date[date] = ev
+        cur = post
+    return [by_date[d] for d in sorted(by_date)]
+
+
+def _won(x):
+    return f"{int(math.ceil(round(x, 6) - 1e-9)):,}"
+
+
+def _snap_ratio(r):
+    """병합·분할·무상증자 비율은 보통 간단한 분수(1/2, 5, 4/5 …) — 반올림된 가액으로 구한 비율을 바로잡는다."""
+    for q in range(1, 11):
+        p = round(r * q)
+        if p and abs(p / q - r) <= r * 0.0005:
+            return p / q
+    return r
+
+
+def apply_adjustments(seibro_price, base_floor, no_floor, events, capital_dates, today, init_price='', issu_dt=''):
+    """조정 이력으로 현재 행사가액·플로어 계산.
+    반환: {'price', 'floor', 'notes'(참고), 'checks'(확인필요), 'capital'(자본변동 비율 반영 여부)}"""
+    out = {'price': seibro_price, 'floor': base_floor, 'notes': [], 'checks': [], 'capital': False}
+    S = _adj_n(seibro_price)
+    init = _adj_n(init_price)
+    floor0 = None if no_floor else _adj_n(base_floor)
+    near = lambda a, b: abs(a - b) <= max(1.0, b * 0.0006)
+    # 플로어 = (발행 당시 가액 × 자본변동 비율 누계) × 비율(70% 등). 비율을 못 구하면 플로어 × 누계.
+    pct = None
+    if floor0 and init:
+        for k in range(10, 21):
+            if abs(init * k * 0.05 - floor0) <= 1.0:
+                pct = k * 0.05
+                break
+    base = ('init', init, pct) if pct else ('floor', floor0, 1.0)
+    R = 1.0
+
+    def cur_floor():
+        if not base[1]:
+            return None
+        return base[1] * R * base[2]
+
+    def scale(r):
+        nonlocal R
+        R *= _snap_ratio(r)
+        out['capital'] = True
+
+    past = [e for e in events if e['date'] <= today]
+    if not past:
+        caps = [d for d in capital_dates if issu_dt and issu_dt <= d <= today]
+        if S and init and caps and floor0 and (S > init * 1.001 or S < floor0 * 0.999):
+            # 조정 공시 없이 가액만 바뀜(병합·분할·무상증자 등) → 플로어도 같은 비율
+            scale(S / init)
+            out['floor'] = _won(cur_floor())
+            out['notes'].append(f"조정공시 없이 행사가 {seibro_price}(최초 {init_price}) — 자본변동({caps[0]}) 비율로 "
+                                f"플로어 {base_floor}→{out['floor']}")
+        elif no_floor and S:
+            out['floor'] = seibro_price
+        return out
+    prev = init if init else None
+    for e in past:
+        if prev is not None and not near(e['pre'], prev):
+            scale(e['pre'] / prev)        # 공시 사이에 가액이 바뀜(이 회차 공시가 따로 없던 할인발행·무상증자 등)
+        if not e['market']:
+            scale(e['post'] / e['pre'])
+        f = cur_floor()
+        if e.get('floor'):
+            base, R = ('floor', e['floor'], 1.0), 1.0
+        elif e['market'] and f and e['post'] < e['pre'] and e['post'] <= f * 1.003:
+            base, R = ('floor', e['post'], 1.0), 1.0     # 시가하락 조정이 한도에 닿음 → 그 값이 실제 한도
+        prev = e['post']
+    last = past[-1]
+    vals = [v for e in past for v in (e['pre'], e['post'])]
+    if any(e.get('guessed') for e in past):
+        print('  ↳ 조정공시 회차 번호가 달라 가액 연속성으로 매칭')
+    if not S:
+        price = last['post']
+        out['notes'].append(f"행사가 SEIBRO 없음 → {last['date']} 조정공시 {_won(price)}")
+    elif near(S, last['post']):
+        price = S
+    elif any(near(S, v) for v in vals) or (init and near(S, init)):
+        price = last['post']
+        out['notes'].append(f"행사가 SEIBRO {seibro_price} 미갱신 → {last['date']} 조정공시 {_won(price)}")
+    else:
+        price = S
+        caps = sorted(d for d in capital_dates if last['date'] <= d <= today)
+        if caps:
+            scale(S / last['post'])
+            out['notes'].append(f"{last['date']} 조정공시({_won(last['post'])}) 뒤 자본변동({caps[0]}) → "
+                                f"SEIBRO 행사가 {seibro_price} 사용")
+        else:
+            out['checks'].append(f"행사가 SEIBRO {seibro_price} ≠ 최근 조정공시 {_won(last['post'])}({last['date']})")
+    floor = price if no_floor else cur_floor()
+    if floor and floor > price * 1.0006:
+        out['checks'].append(f"플로어 계산값 {_won(floor)} > 행사가 → 행사가로 맞춤")
+        floor = price
+    out['price'] = _won(price)
+    out['floor'] = _won(floor) if floor else base_floor
+    if out['capital'] and not no_floor and out['floor'] != base_floor:
+        out['notes'].append(f"플로어 {base_floor or '?'}→{out['floor']} (병합·분할·증자 등 가액조정 비율 반영)")
+    return out
+
+
+ADJ_CACHE_FILE = os.environ.get('ADJ_CACHE_FILE', 'adjust_cache.json')
+_ADJ_CACHE = {}           # '파서버전:접수번호' → parse_adjust_doc 결과 (공시는 바뀌지 않으므로 실행 간 재사용)
+_ADJ_LIST = {}            # (corp_code, 시작일) → 공시 목록 (같은 발행사 여러 회차가 같이 씀)
+_ADJ_LOCK = threading.Lock()
+
+
+def load_adjust_cache():
+    global _ADJ_CACHE
+    try:
+        with open(ADJ_CACHE_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        _ADJ_CACHE = {k: v for k, v in data.items() if k.startswith(ADJ_PARSER_VER + ':')}
+        print(f"  ♻ 가액조정 공시 캐시 {len(_ADJ_CACHE)}건")
+    except Exception:
+        _ADJ_CACHE = {}
+
+
+def save_adjust_cache():
+    try:
+        with _ADJ_LOCK:
+            data = dict(_ADJ_CACHE)
+        with open(ADJ_CACHE_FILE, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False)
+    except Exception as e:
+        print(f"  ⚠ 가액조정 캐시 저장 실패: {e}")
+
+
+def dart_list_since(corp_code, bgn_de, max_pages=6):
+    """발행사의 bgn_de 이후 전체 공시 목록(최신순). 실패면 None."""
+    key = (corp_code, bgn_de)
+    with _ADJ_LOCK:
+        if key in _ADJ_LIST:
+            return _ADJ_LIST[key]
+    items, page = [], 1
+    while page <= max_pages:
+        r = http_get_retry(f"{DART_BASE}/list.json", params={
+            'crtfc_key': DART_KEY, 'corp_code': corp_code, 'bgn_de': bgn_de,
+            'end_de': now_kst().strftime('%Y%m%d'), 'page_no': page, 'page_count': 100,
+        }, timeout=15, kind='dart')
+        if r is None:
+            return None
+        try:
+            data = r.json()
+        except Exception:
+            return None
+        if data.get('status') == '013':
+            break
+        if data.get('status') != '000':
+            return None
+        items += data.get('list', [])
+        if page >= int(data.get('total_page', 1) or 1):
+            break
+        page += 1
+    with _ADJ_LOCK:
+        _ADJ_LIST[key] = items
+    return items
+
+
+def fetch_adjust_history(corp_code, issu_dt, hosu, init_price=''):
+    """발행일 이후 가액조정 공시 → (이 회차 조정 이력, 자본변동 공시일 목록). 목록 조회 실패면 None."""
+    if not corp_code or not _is_date(issu_dt) or not str(hosu).isdigit():
+        return None
+    items = dart_list_since(corp_code, issu_dt.replace('-', ''))
+    if items is None:
+        return None
+    docs, caps = [], set()
+    for it in items:
+        nm = it.get('report_nm', '')
+        rdt = it.get('rcept_dt', '')
+        rdt = f"{rdt[:4]}-{rdt[4:6]}-{rdt[6:]}" if len(rdt) == 8 else rdt
+        if ADJ_CAPITAL_RE.search(nm) and '[첨부정정]' not in nm:
+            caps.add(rdt)
+        if not ADJ_TITLE_RE.search(nm) or '전환주식' in nm:
+            continue
+        rno = it.get('rcept_no', '')
+        ck = f"{ADJ_PARSER_VER}:{rno}"
+        with _ADJ_LOCK:
+            parsed = _ADJ_CACHE.get(ck)
+        if parsed is None:
+            text = _fetch_document_text(rno)
+            if not text:
+                continue
+            parsed = parse_adjust_doc(text)
+            with _ADJ_LOCK:
+                _ADJ_CACHE[ck] = parsed
+        docs.append((rno, rdt, parsed))
+    return adjust_events_from_docs(docs, hosu, init_price), sorted(caps)
+
+
+# ============================================================
 # [v2.4 강화된 CALL 파싱]
 # ============================================================
 def _call_all(clean):
@@ -752,6 +1094,8 @@ def _call_all(clean):
         r'매도청구\s*통지기일',
         r'구분\s+매도청구권?\s*통지',
         r'\d\.\s*매도청구권\s*[:：]',
+        r'콜옵션\s*청구\s*기간', r'매도청구권?\s*(?:행사|청구)\s*기간', r'콜옵션\s*행사일',
+        r'매매대금\s*지급\s*기일\s*매도청구권',
     ]
     anchor_pos = []
     for pat in detail_anchors:
@@ -826,6 +1170,12 @@ def _call_all(clean):
             if rows:
                 _dedup_add([(int(r[0]), _yy_to_iso(r[1]), _yy_to_iso(r[2]),
                              _yy_to_iso(r[2]), r[3]) for r in rows])
+        if not schedule:  # 'N차 통지기한 까지 매매일 가액' — 예: 성호전자 "1차 2026-12-24 까지 2027-02-01 107.7383%"
+            rows = re.findall(
+                r'(\d{1,2})\s*차\s+(\d{4}-\d{2}-\d{2})\s*까지\s+(\d{4}-\d{2}-\d{2})'
+                r'\s+(?:전자등록금액의\s*)?(\d{1,3}(?:\.\d{1,6})?)\s*%', region)
+            if rows:
+                _dedup_add([(int(r[0]), r[1], r[1], r[2], r[3]) for r in rows])
         if not schedule:  # 1날짜(지급기일만)+가액 ISO — 예: 삼보모터스 "1차 2026-05-29 전자등록금액의104.06%"
             rows = re.findall(
                 r'(\d{1,2})\s*차\s+(\d{4}-\d{2}-\d{2})\s+'
@@ -840,6 +1190,14 @@ def _call_all(clean):
             if rows:
                 _dedup_add([(int(r[0]), _kr_to_iso(r[1]), _kr_to_iso(r[1]),
                              _kr_to_iso(r[1]), r[2]) for r in rows])
+
+        if not schedule:  # 차수 없이 '날짜 + 전자등록금액(권면금액)의 N%' 나열 — 예: 오에스피, 파인디앤씨 13CB
+            rows = re.findall(
+                r'(\d{4}-\d{2}-\d{2}|\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일)\s*[:：]?\s*'
+                r'(?:전자등록금액|권면금액|사채원금|권면총액)\s*의\s*(\d{1,3}(?:\.\d{1,6})?)\s*%', region)
+            if rows:
+                ds = [(r[0] if '-' in r[0] else _kr_to_iso(r[0]), r[1]) for r in rows]
+                _dedup_add([(i, d, d, d, rt) for i, (d, rt) in enumerate(ds, 1)])
 
     schedule.sort(key=lambda x: x['chasu'])
 
@@ -903,70 +1261,68 @@ def _call_all(clean):
     return schedule, ytc, ratio, is_fallback
 
 
-def _call_period_months(clean):
-    """서술문 콜에서 행사 주기(매 N개월)를 추출. 없으면 None.
-    예: '매 3개월에 해당하는 날', '매 1개월이 되는 날', '매 6개월마다' → 3/1/6
-    매도청구권(Call Option) 섹션 근처에서만 찾아 PUT 주기와 섞이지 않게 한다.
-    """
-    text = re.sub(r'([가-힣])\n([가-힣])', r'\1\2', clean)
-    # 콜 섹션 앵커 이후 구간에서만 탐색
-    anchors = [m.start() for m in re.finditer(
-        r'매도청구권|Call\s*[Oo]ption|CALL\s*OPTION', text, re.IGNORECASE)]
-    if not anchors:
-        return None
-    region = text[anchors[0]:anchors[0] + 2000]
-    m = re.search(r'매\s*(\d+)\s*개월', region)
-    if m:
-        try:
-            v = int(m.group(1))
-            if 1 <= v <= 12:
-                return v
-        except ValueError:
-            pass
-    return None
+_KDATE = r'(\d{4})\s*[년\-.]\s*(\d{1,2})\s*[월\-.]\s*(\d{1,2})\s*일?'
+_CALL_SEC_RE = re.compile(r'매도\s*청구\s*권|Call\s*Option|콜\s*옵션|중도\s*상환\s*청구\s*권', re.I)
+_CALL_POINT_RE = re.compile(r'(\d+)\s*(?:개월|년)\s*(?:\([^)]*\))?\s*(?:이|가|에)?\s*'
+                            r'(?:경과한|되는|해당하는|해당되는)\s*(?:날|시점|일)\s*(?:인|로)?\s*(?:의\s*전일)?\s*\(?\s*'
+                            + _KDATE)
+_CALL_UNTIL_RE = re.compile(r'전일\s*\(?\s*' + _KDATE + r'\s*\)?\s*까지|까지\s*\(\s*' + _KDATE)
+_CALL_REL_RE = re.compile(r'발행일\s*(?:로부터|이후)\s*(\d+)\s*(개월|년)\s*(?:이|가)?\s*(?:경과한|되는)\s*날'
+                          r'(?!\s*(?:인|\()?\s*\d{4})'
+                          r'(\s*의\s*(?:일\s*\(?\s*1\s*\)?\s*영업일\s*)?전\s*날|\s*의\s*전일)?')
+_CALL_SEC_END_RE = re.compile(r'조기\s*상환\s*(?:청구|지급)|전환에\s*관한\s*사항|10\s*\.\s*합병')
 
 
-def _call_dates_from_narrative(clean):
-    """표 없을 때 서술문에서 CALL 시작/종료 (상세 앵커 우선)"""
-    text = re.sub(r'([가-힣])\n([가-힣])', r'\1\2', clean)
-    idxs = [m.start() for m in re.finditer(
-        r'\[\s*매도청구권|매도청구권\s*\(?\s*Call\s*[Oo]ption\s*\)?\s*에\s*관한|\d\.\s*매도청구권\s*[:：]',
-        text)]
-    if not idxs:
-        idxs = [m.start() for m in re.finditer(r'매도청구권', text)]
-    if not idxs:
-        return '', ''
-    idx = idxs[-1]
-    section = text[idx:idx + 2000]
-    for marker in ['조기상환청구권', '10. 합병', '11. 청약일', '(3) 대금지급', '(4) 매도청구권']:
-        mi = section.find(marker, 50)
-        if 0 < mi:
-            section = section[:mi]
-            break
-    dates = []
-    for m in re.finditer(
-            r'(\d+(?:\.\d+)?)\s*(?:개월|년)\s*(?:\([^)]*\))?\s*(?:이|가|에)?\s*'
-            r'(?:경과한|되는|해당하는|해당되는)\s*날?(?:인)?(?:의\s*전일)?\s*'
-            r'\(?\s*(\d{4})\s*[년\-]?\s*(\d{1,2})\s*[월\-]?\s*(\d{1,2})\s*일?\s*\)?', section):
-        try:
-            dates.append((m.start(), f"{int(m.group(2)):04d}-{int(m.group(3)):02d}-{int(m.group(4)):02d}"))
-        except Exception:
-            pass
-    for m in re.finditer(r'까지\s*\(?\s*(\d{4})\s*년?\s*(\d{1,2})\s*월?\s*(\d{1,2})\s*일?', section):
-        try:
-            dates.append((m.start(), f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"))
-        except Exception:
-            pass
-    dates.sort(key=lambda x: x[0])
-    uniq = []
-    for _, d in dates:
-        if d not in uniq:
-            uniq.append(d)
-    if len(uniq) >= 2:
-        return uniq[0], uniq[1]
-    elif len(uniq) == 1:
-        return uniq[0], ''
-    return '', ''
+def _call_sections(clean):
+    """매도청구권·Call Option·콜옵션·중도상환청구권이 나오는 자리마다 그 뒤 구간(조기상환 청구 문단 전까지)."""
+    text = re.sub(r'\s+', ' ', clean or '')
+    for m in _CALL_SEC_RE.finditer(text):
+        sec = text[m.start():m.start() + 2500]
+        e = _CALL_SEC_END_RE.search(sec, 30)
+        yield sec[:e.start()] if e else sec
+
+
+def _iso(y, mo, d):
+    return f"{int(y):04d}-{int(mo):02d}-{int(d):02d}"
+
+
+def _call_narrative(clean, issu_dt=''):
+    """표 없는 서술형 CALL → (시작, 종료, 매 N개월). 못 찾으면 ('', '', None).
+    예) '발행일로부터 12개월이 되는 날(2025년 6월 28일)부터 1년이 되는 날(2026년 6월 28일)까지'
+        '1년이 경과한 날(2027년 04월 03일), 1회' / '발행 후 1년이 되는 시점인 2026년 07월 04일부터 …'
+        '36개월이 되는 날(2027년 7월 5일)부터 만기 15일 전일(2029년 6월 19일)까지'
+        날짜 없이 '개시일은 발행일로부터 1년이 되는 날, 종료일은 22개월이 되는 날의 일(1)영업일 전 날' → 발행일로 계산"""
+    for sec in _call_sections(clean):
+        pts = [(m.start(), _iso(m.group(2), m.group(3), m.group(4))) for m in _CALL_POINT_RE.finditer(sec)]
+        until = [(m.start(), _iso(*(m.group(1, 2, 3) if m.group(1) else m.group(4, 5, 6))))
+                 for m in _CALL_UNTIL_RE.finditer(sec)]
+        dates = [d for _, d in sorted(pts + until)]
+        if not dates and _is_date(issu_dt):
+            base = datetime.strptime(issu_dt, '%Y-%m-%d')
+            for m in _CALL_REL_RE.finditer(sec):
+                d = base + relativedelta(months=_months_or_years(m.group(1), m.group(2)))
+                if m.group(3):
+                    d = prev_business_day(d - timedelta(days=1))
+                dates.append(d.strftime('%Y-%m-%d'))
+        dates = [d for d in dates if _is_date(d)]
+        if not dates:
+            continue
+        pm = re.search(r'매\s*(\d{1,2})\s*개월', sec)
+        period = int(pm.group(1)) if pm and 1 <= int(pm.group(1)) <= 12 else None
+        return dates[0], (dates[-1] if len(dates) > 1 else dates[0]), period
+    return '', '', None
+
+
+def _call_period_months(clean, issu_dt=''):
+    return _call_narrative(clean, issu_dt)[2]
+
+
+def _call_dates_from_narrative(clean, issu_dt=''):
+    """표 없을 때 서술문에서 CALL 시작/종료"""
+    b, e, _ = _call_narrative(clean, issu_dt)
+    return b, e
+
+
 PUT_KWS = ['조기상환청구', '조기상환 청구', 'Put Option', 'PUT OPTION', 'put option']
 CALL_KWS = ['매도청구', '매수청구', 'Call Option', 'CALL OPTION', 'call option', '콜옵션']
 PUT_NONE_RE = (r'조기\s*상환\s*청구권?\s*(?:\(\s*Put\s*Option\s*\))?\s*(?:에\s*관한\s*사항)?'
@@ -1038,7 +1394,9 @@ def put_dates_from_narrative(clean):
                 break
             ds = d.strftime('%Y-%m-%d')
             fr = (d - timedelta(days=before_from)).strftime('%Y-%m-%d') if before_from is not None else ''
-            to = (d - timedelta(days=before_to)).strftime('%Y-%m-%d') if before_to is not None else ''
+            # 청구기간 종료일이 영업일이 아니면 다음 영업일까지 (공시 공통 문구, 직원 수기파일도 같은 방식)
+            to = next_business_day(d - timedelta(days=before_to)).strftime('%Y-%m-%d') \
+                if before_to is not None else ''
             out.append({'chasu': k + 1, 'from_date': fr, 'to_date': to, 'pay_date': ds,
                         'rate': rates.get(ds, ''), 'estimated': True})
             k += 1
@@ -1047,7 +1405,7 @@ def put_dates_from_narrative(clean):
     return []
 
 
-def dart_parse_disclosure(correction_rcept_no, original_rcept_no, xrc_price=''):
+def dart_parse_disclosure(correction_rcept_no, original_rcept_no, xrc_price='', issu_dt=''):
     result = {
         'ytm': '', 'rfxg_floor': '', 'xrc_begin_dart': '', 'xrc_end_dart': '',
         'put_begin': '', 'put_end': '', 'put_date': '',
@@ -1125,6 +1483,8 @@ def dart_parse_disclosure(correction_rcept_no, original_rcept_no, xrc_price=''):
     _floors = [_rfxg(t) for t in texts_primary]
     result['rfxg_floor'] = (next((f for f in _floors if f and f != 'DASH'), '')
                             or (xrc_price if 'DASH' in _floors else ''))
+    # 리픽싱 없음('-') → 플로어는 행사가액을 따라간다 (가액조정 반영 때 같이 움직이도록 표시)
+    result['rfxg_none'] = 'DASH' in _floors and not any(f and f != 'DASH' for f in _floors)
     # v3.0: 공시에 최저조정가액이 '-'(리픽싱 없음)일 때만 행사가액을 플로어로 쓴다.
     #   예전에는 '못 찾음'도 행사가액으로 채워, 리픽싱 후 낮아진 현재 행사가가 플로어로 잘못 들어갔다.
     if result['rfxg_floor']:
@@ -1309,13 +1669,13 @@ def dart_parse_disclosure(correction_rcept_no, original_rcept_no, xrc_price=''):
     # 표 없고 비율만 있으면 서술문에서 날짜
     if not result['call_schedule'] and result['call_ratio']:
         for text in texts_primary:
-            cb, ce = _call_dates_from_narrative(text)
+            cb, ce, period = _call_narrative(text, issu_dt)
             if cb:
                 result['call_begin'] = cb
                 result['call_end'] = ce
-                # 주기(매 N개월)도 함께 추출 → 차수별 날짜 자동생성 시도
-                period = _call_period_months(text)
-                result['call_period_months'] = period
+                result['call_estimated'] = True
+                # 주기(매 N개월)도 함께 → 차수별 날짜 자동생성. 한 번뿐(시작=종료)이면 그 하루.
+                result['call_period_months'] = period or (12 if cb == ce else None)
                 break
 
     # 서술문 콜에 시작·종료·주기가 모두 있으면 call_schedule을 '추정'으로 자동생성
@@ -1384,7 +1744,7 @@ def parse_dart_for_bond(issuer_corp_code, issu_dt_str, xrc_price='', bond_type='
     if not correction_no and not original_no:
         return empty_dart_data(status)
     try:
-        data = dart_parse_disclosure(correction_no, original_no, xrc_price=xrc_price)
+        data = dart_parse_disclosure(correction_no, original_no, xrc_price=xrc_price, issu_dt=issu_dt_str)
     except Exception as e:
         print(f"  ⚠ 공시 본문 파싱 오류: {e}")
         return empty_dart_data('parse_error')
@@ -1514,6 +1874,83 @@ def _is_date(s):
     return bool(re.fullmatch(r'\d{4}-\d{2}-\d{2}', str(s or '')))
 
 
+MANUAL_TERMS_FILE = os.environ.get('MANUAL_TERMS_FILE', 'manual_terms.json')
+MANUAL_TERMS = {}
+
+
+def load_manual_terms():
+    """비상장 발행사처럼 발행결정 공시가 없는 종목의 발행조건(manual_terms.json, ISIN 기준)"""
+    global MANUAL_TERMS
+    try:
+        with open(MANUAL_TERMS_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        MANUAL_TERMS = {k: v for k, v in data.items() if k.startswith('KR') and isinstance(v, dict)}
+        print(f"📒 수동 발행조건 {len(MANUAL_TERMS)}종목 ({MANUAL_TERMS_FILE})")
+    except FileNotFoundError:
+        MANUAL_TERMS = {}
+    except Exception as e:
+        MANUAL_TERMS = {}
+        print(f"  ⚠ {MANUAL_TERMS_FILE} 읽기 실패: {e}")
+
+
+def _pick_next(schedule):
+    nxt = next((p for p in schedule if (p.get('to_date') or p.get('pay_date')) >= TODAY), schedule[-1])
+    return nxt
+
+
+def apply_manual_terms(res, man):
+    """SEIBRO·DART에서 못 가져온 칸만 수동 조건으로 채운다(이름은 수동 값이 우선 — 사명 변경 반영)."""
+    used = []
+
+    def fill(key, val):
+        if val not in (None, '') and _s(res.get(key)) in (('', '-') if key == 'xrc_price' else ('',)):
+            res[key] = val
+            used.append(key)
+    if man.get('corp_name'):
+        res['corp_name'] = man['corp_name']
+    if man.get('issuer_corp_code') and not res.get('issuer_corp_code'):
+        res['issuer_corp_code'] = man['issuer_corp_code']
+    for k in ('target_corp_name', 'target_stock_code', 'xrc_price', 'xrc_begin', 'xrc_end', 'coupon', 'ytm'):
+        fill(k, man.get(k))
+    if man.get('no_refix') and not _s(res.get('rfxg_floor')):
+        res['rfxg_floor'] = res.get('xrc_price', '')
+        used.append('rfxg_floor')
+    elif man.get('rfxg_floor'):
+        fill('rfxg_floor', man['rfxg_floor'])
+    br = res.get('basic_row') or []
+    if len(br) == 4 and man.get('issu_dt') and br[2] in ('', '-'):
+        br[2] = man['issu_dt']
+    if len(br) == 4 and man.get('xpir_dt') and br[3] in ('', '-'):
+        br[3] = man['xpir_dt']
+    put = res.get('put') or {}
+    if man.get('put_schedule') and not res.get('put_schedule') and _s(put.get('put_date')) in ('', '-'):
+        sch = man['put_schedule']
+        nxt = _pick_next(sch)
+        res['put_schedule'] = sch
+        res['put'] = {'put_begin': nxt['from_date'], 'put_end': nxt['to_date'], 'put_date': nxt['pay_date']}
+        used.append('PUT')
+    call = res.get('call') or {}
+    if _s(call.get('call_ratio')) in ('', '-') and not res.get('call_schedule'):
+        if man.get('call') == '-':
+            res['call'] = {'call_ratio': '-', 'call_begin': '-', 'call_end': '-', 'fallback': False}
+            used.append('CALL(없음)')
+        elif man.get('call_schedule'):
+            sch = man['call_schedule']
+            res['call_schedule'] = sch
+            res['call'] = {'call_ratio': man.get('call_ratio', ''), 'call_begin': sch[0]['from_date'],
+                           'call_end': sch[-1]['from_date'], 'fallback': False}
+            if man.get('ytc'):
+                res['ytc'] = man['ytc']
+            used.append('CALL')
+    if used:
+        if res.get('doc_status') not in DART_TRUSTED:
+            res['doc_status'] = 'manual'
+        res.setdefault('manual_notes', []).append(
+            f"발행결정 공시 없음(비상장 발행사) → {MANUAL_TERMS_FILE} 조건 사용: {','.join(used)}")
+        print(f"  📒 수동 발행조건 적용: {', '.join(used)}")
+    return res
+
+
 def get_mezzanine_data(isin, existing_row):
     _doc_cache().clear()
     lookup = canonical_isin(isin)
@@ -1601,6 +2038,27 @@ def get_mezzanine_data(isin, existing_row):
     else:
         print(f"  ℹ DART 스킵 (issu_dt={issu_dt}, corp_code={issuer_corp_code})")
 
+    # v3.1 가액조정 공시(리픽싱·병합·분할·무상증자·할인발행) 반영 → 현재 행사가액·플로어
+    xrc_price, rfxg_floor = exercise.get('xrc_price', ''), dart_data['rfxg_floor']
+    adj = {'notes': [], 'checks': [], 'capital': False, 'n': 0}
+    if API_DART and issuer_corp_code and hosu and _is_date(issu_dt):
+        try:
+            hist = fetch_adjust_history(issuer_corp_code, issu_dt, hosu, dart_data.get('init_price', ''))
+        except Exception as e:
+            hist = None
+            print(f"  ⚠ 가액조정 공시 조회 오류: {e}")
+        if hist is not None:
+            events, caps = hist
+            a = apply_adjustments(xrc_price, rfxg_floor, dart_data.get('rfxg_none', False), events, caps,
+                                  TODAY, dart_data.get('init_price', ''), issu_dt)
+            adj.update(notes=a['notes'], checks=a['checks'], capital=a['capital'], n=len(events))
+            if (a['price'], a['floor']) != (xrc_price, rfxg_floor) or events:
+                print(f"  🔧 가액조정 공시 {len(events)}건 → 행사가 {xrc_price or '?'}→{a['price']}, "
+                      f"플로어 {rfxg_floor or '?'}→{a['floor']}")
+            xrc_price, rfxg_floor = a['price'], a['floor']
+        else:
+            print("  ℹ 가액조정 공시 목록 조회 실패 (SEIBRO 값 사용)")
+
     final_xrc_begin = dart_data.get('xrc_begin_dart') or exercise['xrc_begin']
     final_xrc_end = dart_data.get('xrc_end_dart') or exercise['xrc_end']
 
@@ -1630,14 +2088,16 @@ def get_mezzanine_data(isin, existing_row):
     if _is_date(final_xrc_begin) and _is_date(final_xrc_end) and final_xrc_begin > final_xrc_end:
         final_xrc_begin, final_xrc_end = final_xrc_end, final_xrc_begin
 
-    return {
+    result = {
         'isin': isin, 'lookup_isin': lookup, 'basic_ok': bool(basic), 'basic_source': basic_source,
         'hold_ref': ref or {},
         'secn_nm': basic['secn_nm'] if basic else '',
         'doc_status': dart_data.get('doc_status', ''),
         'corp_name': corp_name, 'basic_row': basic_row, 'coupon': coupon,
-        'ytm': dart_data['ytm'], 'xrc_price': exercise.get('xrc_price', ''),
-        'rfxg_floor': dart_data['rfxg_floor'], 'xrc_begin': final_xrc_begin, 'xrc_end': final_xrc_end,
+        'ytm': dart_data['ytm'], 'xrc_price': xrc_price,
+        'rfxg_floor': rfxg_floor, 'xrc_begin': final_xrc_begin, 'xrc_end': final_xrc_end,
+        'adj_notes': adj['notes'], 'adj_checks': adj['checks'], 'adj_capital': adj['capital'],
+        'call_estimated': bool(dart_data.get('call_estimated')),
         'put': final_put, 'call': final_call, 'ytc': dart_data.get('ytc', ''),
         'issuer_stock_code': issuer_stock_code, 'issuer_corp_code': issuer_corp_code,
         'target_corp_name': target_corp_name, 'target_stock_code': target_stock_code,
@@ -1648,6 +2108,10 @@ def get_mezzanine_data(isin, existing_row):
         'init_price': dart_data.get('init_price', ''),
         'issu_dt': issu_dt, 'xpir_dt': basic_row[3] if len(basic_row) > 3 else '',
     }
+    man = MANUAL_TERMS.get(isin) or MANUAL_TERMS.get(lookup)
+    if man:
+        apply_manual_terms(result, man)
+    return result
 
 
 # ============================================================
@@ -1830,7 +2294,7 @@ COL_NAMES = ['종목명', '종목코드', '회차', '종류', '발행일', '만�
 CHECK_COL = 24          # Y
 UPDATED_COL = 26        # AA
 DART_TRUSTED = ('verified',)          # 공시 회차까지 확인된 상태
-SCHEDULE_REBUILD = ('verified', 'unverified')   # 이 상태일 때만 풋콜스케줄 새로 만듦
+SCHEDULE_REBUILD = ('verified', 'unverified', 'manual')   # 이 상태일 때만 풋콜스케줄 새로 만듦
 
 COLOR_WHITE = {'red': 1.0, 'green': 1.0, 'blue': 1.0}
 COLOR_ERROR = {'red': 0.98, 'green': 0.80, 'blue': 0.80}    # 연한 빨강: 값이 틀렸을 가능성 높음
@@ -1920,6 +2384,25 @@ def _num(s):
         return None
 
 
+def is_mezzanine(v):
+    return _s(v.get(3) if isinstance(v, dict) else v[3]) in ('CB', 'EB', 'BW')
+
+
+def row_notes(r, v=None):
+    """Y열에 '참고:'로 남길 메모(색 표시 안 함) — 값을 공시로 바로잡은 내역 등."""
+    if v is not None and r.get('basic_ok') and not is_mezzanine(v):
+        return ['CB·EB·BW가 아닌 채권 → 자동점검 생략']
+    notes = list(r.get('adj_notes') or [])
+    notes += list(r.get('manual_notes') or [])
+    if r.get('basic_source') == 'holdings':
+        notes.append('SEIBRO 기본정보 없음 → 회차·발행일·만기는 보유내역 파일 기준')
+    if r.get('put_estimated') == 'window':
+        notes.append('PUT 일정은 서술형 공시로 계산(청구 종료일이 휴일이면 다음 영업일)')
+    if r.get('call_estimated'):
+        notes.append('CALL 일정은 서술형 공시로 계산')
+    return notes
+
+
 def check_row(v, r, dup_count=1, kept=None):
     """값 점검. 반환: (오류 목록, 확인필요 목록)"""
     errors, checks = [], []
@@ -1965,8 +2448,6 @@ def check_row(v, r, dup_count=1, kept=None):
             errors.append(f"보유내역 발행일({ref['issu']})과 다름")
         if r.get('basic_source') == 'seibro' and ref.get('xpir') and v[5] and ref['xpir'] != v[5]:
             checks.append(f"보유내역 만기일({ref['xpir']})과 다름")
-        if r.get('basic_source') == 'holdings':
-            checks.append('SEIBRO 기본정보 없음 → 보유내역 파일 기준')
         if not r.get('basic_ok'):
             checks.append('SEIBRO 기본정보 조회 실패 → 회차·발행일·만기 기존 유지')
         if status == 'unverified':
@@ -1978,9 +2459,12 @@ def check_row(v, r, dup_count=1, kept=None):
         elif status == 'skipped' and not r.get('issuer_corp_code'):
             checks.append('발행사 DART 코드 없음 → 공시 조회 생략')
 
+    checks += r.get('adj_checks') or []
     price, floor = _num(v[8]), _num(v[9])
     init = _num(r.get('init_price'))
-    if price and init and v[3] in ('CB', 'BW') and (price > init * 1.05 or price < init * 0.45):
+    if r.get('adj_capital'):
+        pass    # 병합·분할·증자 등 가액조정을 공시로 확인해 플로어까지 반영함 (참고 메모로 남김)
+    elif price and init and v[3] in ('CB', 'BW') and (price > init * 1.05 or price < init * 0.45):
         # 리픽싱만으로는 최초가의 약 50~100% 범위를 벗어나기 어렵다 → 주식병합·분할·무상증자 등 추정
         checks.append(f'자본변동 추정(공시 최초가 {r["init_price"]}→현재 {v[8]}): 플로어가 발행 당시 기준일 수 있음')
     elif price and floor and floor > price:
@@ -1989,8 +2473,6 @@ def check_row(v, r, dup_count=1, kept=None):
         checks.append('행사가액 없음')
     if r.get('put_estimated') == 'pay_only':
         checks.append('PUT 청구기간 공시에 없음(지급일만 추정)')
-    elif r.get('put_estimated'):
-        checks.append('PUT 일정 서술형 공시로 계산(휴일 미반영)')
     ratio = _num(v[16])
     if ratio and ratio > 0 and (not cb or not ce):
         checks.append('CALL 비율은 있는데 기간 없음')
@@ -2097,6 +2579,8 @@ async def main():
     if API_DART:
         load_dart_corp_codes()
     load_holdings_reference()
+    load_manual_terms()
+    load_adjust_cache()
 
     print("📋 포트폴리오 시트 읽는 중...")
     all_values = worksheet.get_all_values()
@@ -2161,6 +2645,7 @@ async def main():
             result['_has_manual_call'] = has_manual
             results[isin] = result
     print(f"\n⏱ 종목 조회 {time.time() - started:.0f}초")
+    save_adjust_cache()
 
     # ── [안전장치] 네트워크 전면 실패면 시트를 건드리지 않음
     seibro_total = NET_STATS['seibro_ok'] + NET_STATS['seibro_fail']
@@ -2199,7 +2684,10 @@ async def main():
             else:
                 v, kept = merge_row_values(r, cur_row)
             errors, checks = check_row(v, r, dup_count=len(places), kept=kept)
-            check_text = ' / '.join(errors + checks)
+            notes = [] if r.get('_error') else row_notes(r, v)
+            if not r.get('_error') and r.get('basic_ok') and not is_mezzanine(v):
+                checks = []     # 일반사채: 공시·행사가·PUT 점검은 해당 없음 (날짜 오류만 본다)
+            check_text = ' / '.join(errors + checks + [f'참고: {n}' for n in notes])
             if errors:
                 n_err += 1
             elif checks:

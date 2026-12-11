@@ -1,2 +1,4 @@
 __pycache__/
 *.pyc
+corp_code_cache.json
+adjust_cache.json
