@@ -1196,7 +1196,12 @@ def _call_all(clean):
                 r'(\d{4}-\d{2}-\d{2}|\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일)\s*[:：]?\s*'
                 r'(?:전자등록금액|권면금액|사채원금|권면총액)\s*의\s*(\d{1,3}(?:\.\d{1,6})?)\s*%', region)
             if rows:
-                ds = [(r[0] if '-' in r[0] else _kr_to_iso(r[0]), r[1]) for r in rows]
+                ds = []
+                for r in rows:      # 같은 표가 요약·본문에 반복돼도 날짜 기준으로 한 번만
+                    d = r[0] if '-' in r[0] else _kr_to_iso(r[0])
+                    if d not in [x[0] for x in ds]:
+                        ds.append((d, r[1]))
+                ds.sort()
                 _dedup_add([(i, d, d, d, rt) for i, (d, rt) in enumerate(ds, 1)])
 
     schedule.sort(key=lambda x: x['chasu'])
@@ -1220,6 +1225,7 @@ def _call_all(clean):
         r'인수금액의\s*(\d+(?:\.\d+)?)\s*%',
         r'권면금액\s*합계액의\s*(\d+(?:\.\d+)?)\s*%',
         r'콜옵션\s*(\d+(?:\.\d+)?)\s*%',
+        r'권면\s*(?:금액|총액)의\s*(\d+(?:\.\d+)?)\s*%\s*(?:를|을)?\s*(?:초과|총\s*한도|한도|이내|범위)',
     ]
     for m in re.finditer(strong[0], text, re.IGNORECASE):
         try:
