@@ -881,6 +881,8 @@ def _fetch_document_text(rcept_no):
 #      조정되면 같은 비율로 조정된다(표준 약관: '발행 당시 전환가액(…이미 조정한 경우 이를 감안한 가격)의 70%').
 #      공시에 조정 한도가 적혀 있으면 그 값이 우선이고, 시가하락 조정이 한도에 닿았으면 그 값이 곧 한도다.
 ADJ_NUM = r'([0-9][0-9,]*(?:\.[0-9]+)?)'
+RFXG_RESTATE_RE = re.compile(r'감안|조정된\s*(?:전환|행사|교환)?\s*가(?:액|격)|이미\s*(?:하향|상향)?\s*(?:또는\s*상향\s*)?조정'
+                             r'|5\s*-\s*23\s*조')
 ADJ_TITLE_RE = re.compile(r'(?:전환|교환|행사)가액[가-힣ㆍ]*조정')
 ADJ_CAPITAL_RE = re.compile(r'주식병합|액면병합|주식분할|액면분할|무상증자|감자|합병|권리락|주식배당')
 ADJ_MARKET_RE = re.compile(r'시가|주가\s*(?:하락|상승)|리픽싱|하향\s*조정|상향\s*조정|평균\s*주가')
@@ -1613,6 +1615,9 @@ def dart_parse_disclosure(correction_rcept_no, original_rcept_no, xrc_price='', 
                     return f"{n:,}"
             except Exception:
                 pass
+        if not dash and re.search(r'시가\s*하락에\s*따른\s*(?:전환|교환|행사)\s*가(?:액|격)\s*(?:의\s*)?조정\s*[:：]?\s*'
+                                  r'(?:없음|해당\s*(?:사항\s*)?없음)', clean):
+            dash = True     # '다. 시가하락에 따른 교환가액 조정 : 없음' (해성산업 2EB) → 리픽싱 없음
         return 'DASH' if dash else ''
     # 사채 발행총액 (권리현황 카드 '보유 / 발행총액')
     for t in texts_primary:
@@ -1636,6 +1641,15 @@ def dart_parse_disclosure(correction_rcept_no, original_rcept_no, xrc_price='', 
                             or (xrc_price if 'DASH' in _floors else ''))
     # 리픽싱 없음('-') → 플로어는 행사가액을 따라간다 (가액조정 반영 때 같이 움직이도록 표시)
     result['rfxg_none'] = 'DASH' in _floors and not any(f and f != 'DASH' for f in _floors)
+    # 플로어 조항에 '조정일 전에 할인발행·감자 등으로 이미 조정했으면 그 조정된 가액 기준'(감안) 문구가 있는지.
+    # 있어야 병합·분할·증자 때 플로어도 같은 비율로 움직인다. 없으면 Y열에서 확인 요청 (None=근거 문장 못 찾음)
+    result['rfxg_restate'] = None
+    if result['rfxg_floor'] and not result['rfxg_none']:
+        for t in texts_primary:
+            g = re.search(r'최저\s*조정가액\s*근거(.{0,700})', re.sub(r'\s+', ' ', t))
+            if g:
+                result['rfxg_restate'] = bool(RFXG_RESTATE_RE.search(g.group(1)))
+                break
     # v3.0: 공시에 최저조정가액이 '-'(리픽싱 없음)일 때만 행사가액을 플로어로 쓴다.
     #   예전에는 '못 찾음'도 행사가액으로 채워, 리픽싱 후 낮아진 현재 행사가가 플로어로 잘못 들어갔다.
     if result['rfxg_floor']:
@@ -2551,6 +2565,7 @@ def get_mezzanine_data(isin, existing_row):
         'call_schedule': dart_data.get('call_schedule', []),
         'put_estimated': dart_data.get('put_estimated') or '',
         'init_price': dart_data.get('init_price', ''),
+        'rfxg_restate': dart_data.get('rfxg_restate'),
         'issu_dt': issu_dt, 'xpir_dt': basic_row[3] if len(basic_row) > 3 else '',
     }
     man = MANUAL_TERMS.get(isin) or MANUAL_TERMS.get(lookup)
@@ -2922,6 +2937,8 @@ def check_row(v, r, dup_count=1, kept=None):
     elif price and init and v[3] in ('CB', 'BW') and (price > init * 1.05 or price < init * 0.45):
         # 리픽싱만으로는 최초가의 약 50~100% 범위를 벗어나기 어렵다 → 주식병합·분할·무상증자 등 추정
         checks.append(f'자본변동 추정(공시 최초가 {r["init_price"]}→현재 {v[8]}): 플로어가 발행 당시 기준일 수 있음')
+    if r.get('adj_capital') and r.get('rfxg_restate') is False and v[9] and v[9] != '-':
+        checks.append("플로어 조항에 '이미 조정한 경우 그 가액 기준' 문구가 없는데 병합·증자 비율로 플로어를 조정함 → 계약 확인")
     if price and floor and floor > price * 1.0006:
         checks.append('플로어>행사가(계약상 한도가 그대로인 경우인지, 자본변동 조정 누락인지 확인)')
     if not v[8]:

@@ -852,7 +852,30 @@ def test_floor_above_price():
     v[3], v[4], v[5], v[8], v[9] = 'CB', '2025-04-18', '2030-04-18', '7,500', '8,000'
     _, checks = M.check_row(v, {'adj_capital': True, 'init_price': '10,000', 'doc_status': 'verified'})
     assert any('플로어>행사가' in c for c in checks), checks
-    print("  ✓ 플로어>행사가는 값 그대로 두고 확인만")
+    # 플로어 조항에 '이미 조정한 경우 그 가액 기준' 문구가 없는데 병합·증자 비율로 플로어를 조정했으면 확인 요청
+    v[8], v[9] = '7,500', '5,250'
+    base = {'adj_capital': True, 'init_price': '10,000', 'doc_status': 'verified'}
+    _, c1 = M.check_row(v, dict(base, rfxg_restate=False))
+    _, c2 = M.check_row(v, dict(base, rfxg_restate=True))
+    assert any('문구가 없는데' in c for c in c1) and not any('문구가 없는데' in c for c in c2), (c1, c2)
+    lim = ("최저 조정가액 (원) 7,000 최저 조정가액 근거 [인수계약서] 새로운 전환가액은 발행 당시 전환가액"
+           "(조정일 전에 신주의 할인발행 등의 사유로 전환가액을 이미 조정한 경우에는 이를 감안하여 산정한 가격)의 70% 이상")
+    assert M.RFXG_RESTATE_RE.search(lim.split('근거')[1])
+    assert not M.RFXG_RESTATE_RE.search("새로운 전환가액은 발행 당시 전환가액의 70% 이상으로 한다.")
+    assert M.RFXG_RESTATE_RE.search("전환가격의 최저조정한도는 발행 시점의 전환가격(조정일 전에 본 목 외의 다른 사유로 "
+                                    "전환가격이 이미 조정된 경우에는 그 조정된 전환가격)의 85%")
+    # '시가하락에 따른 교환가액 조정 : 없음' → 리픽싱 없음(플로어=행사가), 최저조정가액 칸이 없어도
+    doc = ("교환가액 (원/주) 8,839 교환가액 조정에 관한 사항 가. 무상증자 등 … 다. 시가하락에 따른 교환가액 조정 : 없음"
+           "라. 최저 교환가격 조정 단위교환가격 조정으로 인하여 조정하여야 할 금액이 1원 미만인 경우에는 절상한다.")
+    orig = M._parse_document_text
+    M._parse_document_text = lambda r: doc
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            x = M.dart_parse_disclosure('', '20251121000372', '8,839', '2025-12-01')
+    finally:
+        M._parse_document_text = orig
+    assert (x['rfxg_floor'], x['rfxg_none']) == ('8,839', True), (x['rfxg_floor'], x['rfxg_none'])
+    print("  ✓ 플로어>행사가는 값 그대로 두고 확인만, 플로어 조정 근거 문구 점검, '시가하락 조정 없음' 인식")
 
 
 if __name__ == '__main__':
