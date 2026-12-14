@@ -1428,6 +1428,8 @@ def _call_narrative(clean, issu_dt=''):
             continue
         pm = re.search(r'매\s*(\d{1,2})\s*개월', sec)
         period = int(pm.group(1)) if pm and 1 <= int(pm.group(1)) <= 12 else None
+        if period is None and re.search(r'매\s*월\s*(?:의\s*)?\d{1,2}\s*일', sec):
+            period = 1     # '…까지 매월의 20일마다' (티엑스알로보틱스 1CB 등)
         return dates[0], (dates[-1] if len(dates) > 1 else dates[0]), period
     return '', '', None
 
