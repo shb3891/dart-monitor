@@ -8,7 +8,8 @@ spec 키:
   corp_code, stock_code
   seibro_fail(True면 SEIBRO 기본정보 실패), doc_hosu(공시 본문 회차를 일부러 다르게), no_doc(공시 없음),
   doc_fail(본문 다운로드 실패), extra_docs([(hosu, issu)] 같은 발행사의 다른 회차 공시),
-  no_xrc_price(SEIBRO가 행사가를 빈 값으로 줌), adj_list_fail(발행사 전체 공시 목록 조회 실패)
+  no_xrc_price(SEIBRO가 행사가를 빈 값으로 줌), seibro_price(SEIBRO 행사가를 공시 최초가와 다르게),
+  adj_list_fail(발행사 전체 공시 목록 조회 실패)
 """
 import io
 import json
@@ -138,7 +139,7 @@ class World:
                                  'ISSU_DT': _ymd(s['issu']), 'XPIR_DT': _ymd(s['xpir']),
                                  'COUPON_RATE': s.get('coupon', '0')}])
         if api == 'getXrcStkStatInfo':
-            r = {'XRC_PRICE': '' if s.get('no_xrc_price') else str(s.get('price', '10000')).replace(',', '')}
+            r = {'XRC_PRICE': '' if s.get('no_xrc_price') else str(s.get('seibro_price') or s.get('price', '10000')).replace(',', '')}
             if s['type'] == 'EB':
                 r.update({'XRC_STK_ISIN': f"KR7{s.get('target_code', '005930')}003",
                           'STK_SECN_NM': s.get('target_name', '삼성전자')})
