@@ -2418,6 +2418,11 @@ def get_mezzanine_data(isin, existing_row):
 
     exercise = parse_exercise_info(lookup) if API_STOCK_APPROVED else {
         'xrc_price': '', 'xrc_begin': '', 'xrc_end': '', 'xrc_stk_isin': '', 'xrc_stk_name': ''}
+    if not exercise.get('xrc_price') and _adj_n(_cell(existing_row or [], 8)):
+        # SEIBRO가 행사가를 일시적으로 빈 값으로 주면 가액조정·플로어 계산의 기준이 사라져
+        # 낮아진 플로어가 발행 당시 값으로 되돌아간다(대동기어 6CB) → 시트의 현재 행사가로 계산
+        exercise['xrc_price'] = _cell(existing_row, 8)
+        print(f"  ↳ SEIBRO 행사가 없음 → 시트 행사가 {exercise['xrc_price']} 기준으로 계산")
 
     target_stock_code = ''
     target_corp_name = ''

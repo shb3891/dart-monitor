@@ -124,11 +124,16 @@ def build_main_case():
                           ('2026-03-02', '8,000', '40,000', '주식병합에 따른 전환가액 조정', '2026-03-02')]),
         # 무상증자로 낮아진 플로어(시트 9,178)인데 이번엔 조정·자본변동 공시 목록이 비어 옴 → 기존 플로어 유지
         base_spec('KR6141414M14', '병합기어', 6, '00000013', '141410', price='10,797', floor='13,220'),
+        # SEIBRO가 행사가를 빈 값으로 줌: 무상증자 공시가 보이면 시트 행사가로 플로어 계산, 안 보이면 기존 플로어 유지
+        base_spec('KR6151515N15', '빈값기어', 6, '00000014', '151510', price='15,552', floor='13,220',
+                  issu='2025-10-24', no_xrc_price=True),
+        base_spec('KR6161616P16', '빈값기어둘', 6, '00000015', '161610', price='15,552', floor='13,220',
+                  issu='2025-10-24', no_xrc_price=True),
         # 비상장 발행사 EB: 발행결정 공시 없음 → manual_terms.json
         base_spec('KR6131313L13', '비상장홀딩스', 1, '00000012', '', type='EB', no_doc=True,
                   target_code='005930', target_name='삼성전자'),
     ]
-    world = World(specs)
+    world = World(specs, capital={'00000014': [{'report_nm': '권리락(무상증자)', 'rcept_dt': '20260731'}]})
     # 보유내역 참고 파일 (SEIBRO가 기본정보를 안 주는 종목의 대체값)
     hd = tempfile.mkdtemp()
     # 펀드 전체 보유내역 형식(자산·종류 열): 채권 + 주식·차입매도·주식선물 + 현금(무시)
@@ -181,6 +186,8 @@ def build_main_case():
               row(name='구리픽싱전자', isin='KR6121212K12', u='121210', ab='3'),     # 사명 변경 전 이름
               row(name='비상장홀딩스', isin='KR6131313L13', ab='3'),
               row(name='병합기어', isin='KR6141414M14', hosu='6', type='CB', price='10,797', floor='9,178', ab='2'),
+              row(name='빈값기어', isin='KR6151515N15', hosu='6', type='CB', price='10,797', floor='13,220', ab='2'),
+              row(name='빈값기어둘', isin='KR6161616P16', hosu='6', type='CB', price='10,797', floor='9,178', ab='2'),
               ]
     ws = FakeWorksheet('포트폴리오', values, rows=200, cols=30)
     return ws, world, tmp_isin
@@ -272,6 +279,10 @@ def test_main_full_flow():
 
     gm = find(ws, 'KR6141414M14')[0]
     assert gm[9] == '9,178', f"조정 공시 목록이 비어 왔는데 플로어가 되돌아감: {gm[8]} / {gm[9]}"
+    e1 = find(ws, 'KR6151515N15')[0]
+    assert (e1[8], e1[9]) == ('10,797', '9,178'), f"SEIBRO 행사가 빈 값 + 무상증자: {e1[8]} / {e1[9]}"
+    e2 = find(ws, 'KR6161616P16')[0]
+    assert (e2[8], e2[9]) == ('10,797', '9,178'), f"SEIBRO 행사가 빈 값인데 플로어가 되돌아감: {e2[8]} / {e2[9]}"
 
     s_rows = sched.get_all_values()[1:]
     assert any(r[0] == 'KR6131313L13' and r[2] == '풋옵션' for r in s_rows), "수동 PUT 일정이 풋콜스케줄에 없음"
