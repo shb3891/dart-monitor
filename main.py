@@ -2443,7 +2443,8 @@ def get_mezzanine_data(isin, existing_row):
             a = apply_adjustments(xrc_price, rfxg_floor, dart_data.get('rfxg_none', False), events, caps,
                                   TODAY, dart_data.get('init_price', ''), issu_dt)
             adj.update(notes=a['notes'], checks=a['checks'], capital=a['capital'], n=len(events),
-                       last_date=a.get('last_date', ''))
+                       last_date=a.get('last_date', ''),
+                       market_dates=[e['date'] for e in events if e.get('market') and e['date'] <= TODAY])
             if (a['price'], a['floor']) != (xrc_price, rfxg_floor) or events:
                 print(f"  🔧 가액조정 공시 {len(events)}건 → 행사가 {xrc_price or '?'}→{a['price']}, "
                       f"플로어 {rfxg_floor or '?'}→{a['floor']}")
@@ -2498,6 +2499,7 @@ def get_mezzanine_data(isin, existing_row):
         'call_estimated': bool(dart_data.get('call_estimated')),
         # 권리현황 카드용
         'issue_amount': dart_data.get('issue_amount', ''), 'adj_last_date': adj.get('last_date', ''),
+        'adj_market_dates': adj.get('market_dates', []),
         'refix_pct': _refix_pct(dart_data.get('rfxg_floor'), dart_data.get('init_price'), dart_data.get('rfxg_none')),
         'rfxg_none': bool(dart_data.get('rfxg_none')),
         'put': final_put, 'call': final_call, 'ytc': dart_data.get('ytc', ''),
@@ -2891,7 +2893,32 @@ def check_row(v, r, dup_count=1, kept=None):
         checks.append('CALL 비율은 있는데 기간 없음')
     if not v[12] and not v[13] and not v[14]:
         checks.append('PUT 정보 없음')
+    checks += refix_checks(v, r, price, floor)
     return errors, checks
+
+
+def refix_checks(v, r, price, floor):
+    """리픽싱 자동점검: ① 한도(플로어)는 있는데 조정일 조항을 못 읽음 ② 실제 시가 조정 공시 날짜가 계산한 조정일과 다름.
+    새 공시 형식이 나와도 Y열에 바로 드러나게 하는 안전장치."""
+    if r.get('_error') or r.get('doc_status') != 'verified' or str(v[3]).strip() not in ('CB', 'BW', 'EB'):
+        return []
+    out = []
+    dates = refix_dates({'issu_dt': v[4], 'xpir_dt': v[5], 'xrc_end': v[11] if _d(v[11]) else '',
+                         'refix_rule': r.get('refix_rule'), 'refix_cycle_months': r.get('refix_cycle_months')})
+    if (not dates and not r.get('refix_rule') and not r.get('rfxg_none')
+            and price and floor and floor < price * 0.995):
+        out.append('리픽싱 한도는 있는데 조정일 조항을 못 읽음 → 리픽싱 일정 없음(공시 확인)')
+
+    def near(d):
+        try:
+            x = datetime.strptime(d, '%Y-%m-%d')
+            return any(abs((x - datetime.strptime(s, '%Y-%m-%d')).days) <= 3 for s in dates)
+        except Exception:
+            return True
+    off = [d for d in (r.get('adj_market_dates') or []) if d >= (v[4] or '') and not near(d)]
+    if dates and off:
+        out.append(f"실제 시가조정일 {off[-1]}이 계산한 리픽싱 일정과 다름(공시 확인)")
+    return out
 
 
 def _row_changes(v, cur_row):

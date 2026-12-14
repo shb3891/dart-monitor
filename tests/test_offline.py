@@ -779,7 +779,17 @@ def test_refix_rules():
         assert r['rfxg_none'] and r['rfxg_floor'] == '3,397' and not r.get('refix_rule'), r
     finally:
         M._parse_document_text = saved
-    print("  ✓ 리픽싱 조항·일정 (형식 6종, 월말, 이자지급일 오탐, 정정으로 리픽싱 삭제)")
+    # Y열 리픽싱 점검: 한도는 있는데 조항 못 읽음 / 실제 조정일이 일정과 다름
+    v = {3: 'CB', 4: '2025-03-05', 5: '2030-03-05', 8: '2,280', 9: '1,596', 11: '2030-02-05'}
+    base = {'doc_status': 'verified', 'rfxg_none': False}
+    assert any('조항을 못 읽음' in c for c in M.refix_checks(v, dict(base), 2280, 1596))
+    rule = M.parse_refix_rule('전환가액 조정에 관한 사항 ' + cases[0][0])
+    ok = dict(base, refix_rule=rule, adj_market_dates=['2026-05-05', '2026-12-07'])   # 12/5(토) → 12/7 공시
+    assert M.refix_checks(v, ok, 2280, 1596) == []
+    bad = dict(base, refix_rule=rule, adj_market_dates=['2026-08-20'])
+    assert any('2026-08-20' in c for c in M.refix_checks(v, bad, 2280, 1596))
+    assert M.refix_checks(v, dict(base, rfxg_none=True), 2280, 2280) == []
+    print("  ✓ 리픽싱 조항·일정 (형식 6종, 월말, 이자지급일 오탐, 정정으로 리픽싱 삭제, Y열 점검)")
 
 
 if __name__ == '__main__':
