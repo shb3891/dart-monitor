@@ -122,6 +122,8 @@ def build_main_case():
         base_spec('KR6121212K12', '리픽싱전자', 9, '00000011', '121210', price='10,000', floor='7,000',
                   adjust=[('2025-10-20', '10,000', '8,000', '시가하락에 따른 전환가액의 조정', '2025-10-18'),
                           ('2026-03-02', '8,000', '40,000', '주식병합에 따른 전환가액 조정', '2026-03-02')]),
+        # 무상증자로 낮아진 플로어(시트 9,178)인데 이번엔 조정·자본변동 공시 목록이 비어 옴 → 기존 플로어 유지
+        base_spec('KR6141414M14', '병합기어', 6, '00000013', '141410', price='10,797', floor='13,220'),
         # 비상장 발행사 EB: 발행결정 공시 없음 → manual_terms.json
         base_spec('KR6131313L13', '비상장홀딩스', 1, '00000012', '', type='EB', no_doc=True,
                   target_code='005930', target_name='삼성전자'),
@@ -178,6 +180,7 @@ def build_main_case():
                   xpir='2030-11-19', v='남의교환대상', w='251270', ab='4'),
               row(name='구리픽싱전자', isin='KR6121212K12', u='121210', ab='3'),     # 사명 변경 전 이름
               row(name='비상장홀딩스', isin='KR6131313L13', ab='3'),
+              row(name='병합기어', isin='KR6141414M14', hosu='6', type='CB', price='10,797', floor='9,178', ab='2'),
               ]
     ws = FakeWorksheet('포트폴리오', values, rows=200, cols=30)
     return ws, world, tmp_isin
@@ -266,6 +269,9 @@ def test_main_full_flow():
     assert u[0] == '새이름홀딩스' and (u[12], u[13], u[14]) == ('2027-11-27', '2027-12-28', '2028-01-26'), u[:15]
     assert u[16] == '-' and u[9] == u[8] and u[7] == '0', u[7:19]
     assert 'manual_terms' in u[24] and '공시 못 찾음' not in u[24], u[24]
+
+    gm = find(ws, 'KR6141414M14')[0]
+    assert gm[9] == '9,178', f"조정 공시 목록이 비어 왔는데 플로어가 되돌아감: {gm[8]} / {gm[9]}"
 
     s_rows = sched.get_all_values()[1:]
     assert any(r[0] == 'KR6131313L13' and r[2] == '풋옵션' for r in s_rows), "수동 PUT 일정이 풋콜스케줄에 없음"
@@ -789,7 +795,20 @@ def test_refix_rules():
     bad = dict(base, refix_rule=rule, adj_market_dates=['2026-08-20'])
     assert any('2026-08-20' in c for c in M.refix_checks(v, bad, 2280, 1596))
     assert M.refix_checks(v, dict(base, rfxg_none=True), 2280, 2280) == []
-    print("  ✓ 리픽싱 조항·일정 (형식 6종, 월말, 이자지급일 오탐, 정정으로 리픽싱 삭제, Y열 점검)")
+    # 가액조정·자본변동 공시 목록 누적: 두 번째 조회에서 목록이 비어 와도 앞서 본 무상증자 공시를 쓴다
+    saved = (M.dart_list_since, dict(M._ADJ_CACHE))
+    try:
+        M._ADJ_CACHE.clear()
+        lists = [[{'rcept_no': '20260731901116', 'rcept_dt': '20260731', 'report_nm': '권리락(무상증자)'}], []]
+        M.dart_list_since = lambda *a, **k: lists.pop(0)
+        first = M.fetch_adjust_history('00000099', '2025-10-24', '6')
+        second = M.fetch_adjust_history('00000099', '2025-10-24', '6')
+        assert first[1] == ['2026-07-31'] and second[1] == ['2026-07-31'], (first, second)
+    finally:
+        M.dart_list_since = saved[0]
+        M._ADJ_CACHE.clear()
+        M._ADJ_CACHE.update(saved[1])
+    print("  ✓ 리픽싱 조항·일정 (형식 6종, 월말, 이자지급일 오탐, 정정으로 리픽싱 삭제, Y열 점검, 공시 목록 누적)")
 
 
 if __name__ == '__main__':

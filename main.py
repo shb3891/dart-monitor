@@ -1148,6 +1148,19 @@ def fetch_adjust_history(corp_code, issu_dt, hosu, init_price=''):
     if items is None:
         return None
     note_rename_items(items)
+    # 가액조정·자본변동 공시 목록을 실행 사이에 누적 보관: DART 목록이 일시적으로 비거나 일부만 와도
+    # 전에 본 공시를 놓치지 않는다(놓치면 낮아진 플로어·행사가가 발행 당시 값으로 되돌아감)
+    ck_list = f"{ADJ_PARSER_VER}:list:{corp_code}"
+    rel = [{'rcept_no': it.get('rcept_no', ''), 'rcept_dt': it.get('rcept_dt', ''), 'report_nm': it.get('report_nm', '')}
+           for it in items if ADJ_TITLE_RE.search(it.get('report_nm', '')) or ADJ_CAPITAL_RE.search(it.get('report_nm', ''))]
+    with _ADJ_LOCK:
+        kept = list(_ADJ_CACHE.get(ck_list) or [])
+        have = {x['rcept_no'] for x in rel}
+        merged = rel + [x for x in kept if x.get('rcept_no') not in have]
+        _ADJ_CACHE[ck_list] = merged
+    seen = {it.get('rcept_no') for it in items}
+    bgn = issu_dt.replace('-', '')
+    items = list(items) + [x for x in merged if x['rcept_no'] not in seen and x.get('rcept_dt', '') >= bgn]
     docs, caps = [], set()
     for it in items:
         nm = it.get('report_nm', '')
@@ -2449,6 +2462,15 @@ def get_mezzanine_data(isin, existing_row):
                 print(f"  🔧 가액조정 공시 {len(events)}건 → 행사가 {xrc_price or '?'}→{a['price']}, "
                       f"플로어 {rfxg_floor or '?'}→{a['floor']}")
             xrc_price, rfxg_floor = a['price'], a['floor']
+            # DART 목록이 일시적으로 비어 오면(자본변동 공시를 못 봄) 병합·무상증자로 낮춘 플로어가 발행 당시 값으로
+            # 되돌아가 '플로어>행사가'가 된다 → 시트의 기존 플로어(행사가 이하)를 유지하고 다음 실행 때 다시 계산
+            old_floor = _adj_n(_cell(existing_row or [], 9))
+            P_, F_ = _adj_n(xrc_price), _adj_n(rfxg_floor)
+            if (not events and not caps and P_ and F_ and F_ > P_ * 1.001
+                    and old_floor and old_floor <= P_ * 1.001):
+                print(f"  ↺ 플로어 {rfxg_floor}가 행사가보다 높게 계산됨(조정·자본변동 공시 목록 비어 옴) "
+                      f"→ 기존 플로어 {_cell(existing_row, 9)} 유지")
+                rfxg_floor = _cell(existing_row, 9)
         else:
             print("  ℹ 가액조정 공시 목록 조회 실패 (SEIBRO 값 사용)")
 
