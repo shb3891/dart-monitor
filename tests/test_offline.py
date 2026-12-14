@@ -927,6 +927,10 @@ def test_price_crosscheck():
     k = R('9,999')                                                # 공시에 없는 조정까지 반영된 SEIBRO 값
     assert k['price'] == '9,999' and 'SEIBRO 값 9,999 사용' in k['note'], k
     assert M.reconcile_price('11,390', 'SEIBRO', '3,528', '2025-01-22', ev, caps, '2026-09-01') is None   # 효력 전
+    # 병합 조정 공시를 효력일 하루 전 적용일로 냈으면(2,278→11,390) 병합을 또 곱하지 않는다
+    ev2 = ev + [{'date': '2026-09-15', 'pre': 2278.0, 'post': 11390.0, 'market': False}]
+    assert M.reconcile_price('11,390', 'SEIBRO', '3,528', '2025-01-22', ev2, caps, '2026-12-14') is None
+    assert M.expected_price('3,528', '2025-01-22', ev2, caps, '2026-12-14') is None
     print("  ✓ 자본변동 비율 계산(병합·분할·무상·유무상·감자) + SEIBRO 행사가 대조")
 
 

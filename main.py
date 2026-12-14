@@ -970,7 +970,20 @@ def expected_price(init, issu_dt, events, cap_events, today):
     반환 (가액, 반영한 자본변동, 모두 정확한 비율인지) 또는 None"""
     past = [e for e in events if e['date'] <= today]
     base, bdate = (past[-1]['post'], past[-1]['date']) if past else (_adj_n(init), issu_dt)
-    caps = [c for c in cap_events if c.get('date') and bdate < c['date'] <= today]
+
+    def _already(c):
+        # 회사가 이 자본변동에 따른 조정 공시를 따로 냈으면(같은 비율, 한 달 안) 이미 반영된 것
+        for e in past:
+            if e.get('market') or not e.get('pre') or not c.get('ratio'):
+                continue
+            try:
+                gap = abs((datetime.strptime(e['date'], '%Y-%m-%d') - datetime.strptime(c['date'], '%Y-%m-%d')).days)
+            except Exception:
+                continue
+            if gap <= 31 and abs(e['post'] / e['pre'] / c['ratio'] - 1) <= 0.02:
+                return True
+        return False
+    caps = [c for c in cap_events if c.get('date') and bdate < c['date'] <= today and not _already(c)]
     if not base or not caps or any(not c.get('ratio') for c in caps):
         return None
     v = float(base)
