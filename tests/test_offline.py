@@ -126,6 +126,11 @@ def build_main_case():
         # (SEIBRO 행사가 10,797 ≠ 최초가 15,552 → 근거 공시가 빠진 실행) → 기존 플로어 유지
         base_spec('KR6141414M14', '병합기어', 6, '00000013', '141410', price='15,552', seibro_price='10,797',
                   floor='13,220', issu='2025-10-24'),
+        # 5:1 액면병합(효력 2026-08-25) 뒤에도 SEIBRO 행사가가 최초가 1,911 그대로 → 공시 비율로 9,555, 플로어 8,122
+        base_spec('KR6191919S19', '병합전자', 2, '00000018', '191910', price='1,911', floor='1,625', issu='2026-04-14'),
+        # 교환사채: 발행사의 액면분할은 교환가액과 무관(교환대상이 다른 회사) → 그대로
+        base_spec('KR6202020T20', '분할홀딩스', 1, '00000019', '202020', type='EB', price='3,793', floor='',
+                  issu='2026-01-27', target_code='025550', target_name='한국선재'),
         # 정보가 다 있는 실행(행사가=최초가, 조정 공시 없음): 시트 플로어가 달라도 공시 값으로 고친다
         base_spec('KR6181818R18', '정상기어', 2, '00000017', '181810', price='10,000', floor='7,000'),
         # SEIBRO가 행사가를 빈 값으로 줌: 무상증자 공시가 보이면 시트 행사가로 플로어 계산, 안 보이면 기존 플로어 유지
@@ -140,7 +145,13 @@ def build_main_case():
         base_spec('KR6131313L13', '비상장홀딩스', 1, '00000012', '', type='EB', no_doc=True,
                   target_code='005930', target_name='삼성전자'),
     ]
-    world = World(specs, capital={'00000014': [{'report_nm': '권리락(무상증자)', 'rcept_dt': '20260731'}]})
+    merge_doc = ("주식병합 결정 1. 주식병합 내용 구분 병합전 병합후 1주당 가액 (원) 100 500 발행주식총수 보통주식(주) "
+                 "17,968,911 3,593,782 2. 주식병합 일정 신주의 효력발생일 2026-08-25 4. 이사회결의일 2026-06-29")
+    split_doc = ("주식분할 결정 1. 주식분할 내용 구분 분할 전 분할 후 1주당 가액(원) 1,000 100 2. 주식분할 일정 "
+                 "신주의 효력발생일 2026-02-24 4. 이사회결의일(결정일) 2025-12-26")
+    world = World(specs, capital={'00000014': [{'report_nm': '권리락(무상증자)', 'rcept_dt': '20260731'}],
+                                  '00000018': [{'report_nm': '주식병합결정', 'rcept_dt': '20260629', 'text': merge_doc}],
+                                  '00000019': [{'report_nm': '주식분할결정', 'rcept_dt': '20251226', 'text': split_doc}]})
     # 보유내역 참고 파일 (SEIBRO가 기본정보를 안 주는 종목의 대체값)
     hd = tempfile.mkdtemp()
     # 펀드 전체 보유내역 형식(자산·종류 열): 채권 + 주식·차입매도·주식선물 + 현금(무시)
@@ -197,6 +208,8 @@ def build_main_case():
               row(name='빈값기어둘', isin='KR6161616P16', hosu='6', type='CB', price='10,797', floor='9,178', ab='2'),
               row(name='목록실패기어', isin='KR6171717Q17', hosu='6', type='CB', price='9,999', floor='9,178', ab='2'),
               row(name='정상기어', isin='KR6181818R18', hosu='2', type='CB', price='10,000', floor='6,500', ab='2'),
+              row(name='병합전자', isin='KR6191919S19', hosu='2', type='CB', price='1,911', floor='1,625', ab='2'),
+              row(name='분할홀딩스', isin='KR6202020T20', hosu='1', type='EB', price='3,793', floor='3,793', ab='2'),
               ]
     ws = FakeWorksheet('포트폴리오', values, rows=200, cols=30)
     return ws, world, tmp_isin
@@ -295,6 +308,12 @@ def test_main_full_flow():
     e3 = find(ws, 'KR6171717Q17')[0]
     assert (e3[8], e3[9]) == ('9,999', '9,178'), f"공시 목록 조회 실패인데 시트 값이 바뀜: {e3[8]} / {e3[9]}"
     assert '목록 조회 실패' in e3[24] and '기존 플로어 9,178' in e3[24] and '행사가 9,999' in e3[24], e3[24]
+    mg = find(ws, 'KR6191919S19')[0]
+    # 플로어 = 조정된 최초가 9,555 × 85% = 8,121.75 → 원단위 절상 8,122 (공시 플로어 1,625×5가 아님)
+    assert (mg[8], mg[9]) == ('9,555', '8,122'), f"병합 뒤 SEIBRO 최초가 그대로인데 공시 비율로 안 고침: {mg[8]} / {mg[9]}"
+    assert '반영 전 값' in mg[24] and '9,555' in mg[24], mg[24]
+    eb = find(ws, 'KR6202020T20')[0]
+    assert eb[8] == '3,793', f"교환사채에 발행사 액면분할을 반영함: {eb[8]}"
     ok = find(ws, 'KR6181818R18')[0]
     assert (ok[8], ok[9]) == ('10,000', '7,000'), f"정보가 다 있는데 공시 플로어로 안 고침: {ok[8]} / {ok[9]}"
     assert '유지' not in ok[24], ok[24]
@@ -878,6 +897,43 @@ def test_floor_above_price():
     print("  ✓ 플로어>행사가는 값 그대로 두고 확인만, 플로어 조정 근거 문구 점검, '시가하락 조정 없음' 인식")
 
 
+def test_price_crosscheck():
+    """자본변동 결정 공시 비율 계산 + SEIBRO 행사가와 대조해 값 고르기"""
+    P = M.parse_capital_doc
+    m = P("1. 주식병합 내용 구분 병합전 병합후 1주당 가액 (원) 500 2,500 신주의 효력발생일 2026-09-16 "
+          "4. 이사회결의일 2026-07-22", '[기재정정]주식병합결정')
+    assert (m['kind'], m['ratio'], m['date'], m['exact']) == ('병합', 5.0, '2026-09-16', True), m
+    sp = P("구분 분할 전 분할 후 1주당 가액(원) 1,000 500 신주의 효력발생일 2026-04-14", '주식분할결정')
+    assert sp['ratio'] == 0.5, sp
+    mu = P("무상증자 결정 1. 신주의 종류와 수 보통주식 (주) 25,477,446 기타주식 (주) - 2. 1주당 액면가액 (원) 500 "
+           "3. 증자전 발행주식총수 보통주식 (주) 8,494,865 기타주식 (주) 7,903 4. 신주배정기준일 2025.07.01",
+           '주요사항보고서(무상증자결정)')
+    assert mu['date'] == '2025-07-01' and M.math.ceil(8282 * mu['ratio']) == 2073, mu   # SCL사이언스 3CB
+    yu = P("유무상증자 결정 Ⅰ. 유상증자 1. 신주의 종류와 수 보통주식 (주) 5,767,800 기타주식 (주) - "
+           "3. 증자전 발행주식총수 (주) 보통주식 (주) 8,987,520 기타주식 (주) - 6. 신주 발행가액 확정발행가 보통주식 (원) 6,980 "
+           "12. 납입일 2026년 07월 28일 Ⅱ. 무상증자 1. 신주의 종류와 수 보통주식 (주) 4,426,596 기타주식 (주) - "
+           "3. 증자전 발행주식총수 보통주식 (주) 14,755,320 기타주식 (주) - 4. 신주배정기준일 2026년 08월 04일 "
+           "기준주가로 하여 할인율 25%를 적용", '[기재정정]주요사항보고서(유무상증자결정)')
+    assert yu['date'] == '2026-08-04' and not yu['exact'] and abs(15552 * yu['ratio'] - 10797) < 10, yu   # 대동기어 6CB
+    assert P("7. 감자방법 자기주식 소각 8. 감자사유 …", '주요사항보고서(감자결정)') is None
+    assert P("감자 …", '주요사항보고서(감자결정)(자회사의 주요경영사항)') is None
+    caps = M.dedupe_cap_events([('20260722900460', m), ('20260930900497', dict(m, date='2026-09-16'))])
+    assert len(caps) == 1
+    ev = [{'date': '2026-03-23', 'pre': 2470.0, 'post': 2278.0, 'market': False}]
+    R = lambda cur: M.reconcile_price(cur, 'SEIBRO', '3,528', '2025-01-22', ev, caps, '2026-12-14')
+    assert R('11,390') is None                                    # 아이씨에이치 3CB: 공시 계산값과 같음
+    assert R('2,278')['price'] == '11,390' and '반영 전 값' in R('2,278')['note']   # SEIBRO가 병합 전 값
+    assert R('')['price'] == '11,390'                             # 행사가 없음
+    k = R('9,999')                                                # 공시에 없는 조정까지 반영된 SEIBRO 값
+    assert k['price'] == '9,999' and 'SEIBRO 값 9,999 사용' in k['note'], k
+    assert M.reconcile_price('11,390', 'SEIBRO', '3,528', '2025-01-22', ev, caps, '2026-09-01') is None   # 효력 전
+    # 병합 조정 공시를 효력일 하루 전 적용일로 냈으면(2,278→11,390) 병합을 또 곱하지 않는다
+    ev2 = ev + [{'date': '2026-09-15', 'pre': 2278.0, 'post': 11390.0, 'market': False}]
+    assert M.reconcile_price('11,390', 'SEIBRO', '3,528', '2025-01-22', ev2, caps, '2026-12-14') is None
+    assert M.expected_price('3,528', '2025-01-22', ev2, caps, '2026-12-14') is None
+    print("  ✓ 자본변동 비율 계산(병합·분할·무상·유무상·감자) + SEIBRO 행사가 대조")
+
+
 if __name__ == '__main__':
     test_helpers()
     test_main_full_flow()
@@ -890,4 +946,5 @@ if __name__ == '__main__':
     test_put_table_formats()
     test_refix_rules()
     test_floor_above_price()
+    test_price_crosscheck()
     print("ALL OK")
