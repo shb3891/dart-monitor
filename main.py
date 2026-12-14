@@ -1615,6 +1615,9 @@ def dart_parse_disclosure(correction_rcept_no, original_rcept_no, xrc_price='', 
                     return f"{n:,}"
             except Exception:
                 pass
+        if not dash and re.search(r'시가\s*하락에\s*따른\s*(?:전환|교환|행사)\s*가(?:액|격)\s*(?:의\s*)?조정\s*[:：]?\s*'
+                                  r'(?:없음|해당\s*(?:사항\s*)?없음)', clean):
+            dash = True     # '다. 시가하락에 따른 교환가액 조정 : 없음' (해성산업 2EB) → 리픽싱 없음
         return 'DASH' if dash else ''
     # 사채 발행총액 (권리현황 카드 '보유 / 발행총액')
     for t in texts_primary:

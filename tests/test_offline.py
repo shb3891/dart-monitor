@@ -864,7 +864,18 @@ def test_floor_above_price():
     assert not M.RFXG_RESTATE_RE.search("새로운 전환가액은 발행 당시 전환가액의 70% 이상으로 한다.")
     assert M.RFXG_RESTATE_RE.search("전환가격의 최저조정한도는 발행 시점의 전환가격(조정일 전에 본 목 외의 다른 사유로 "
                                     "전환가격이 이미 조정된 경우에는 그 조정된 전환가격)의 85%")
-    print("  ✓ 플로어>행사가는 값 그대로 두고 확인만, 플로어 조정 근거 문구 점검")
+    # '시가하락에 따른 교환가액 조정 : 없음' → 리픽싱 없음(플로어=행사가), 최저조정가액 칸이 없어도
+    doc = ("교환가액 (원/주) 8,839 교환가액 조정에 관한 사항 가. 무상증자 등 … 다. 시가하락에 따른 교환가액 조정 : 없음"
+           "라. 최저 교환가격 조정 단위교환가격 조정으로 인하여 조정하여야 할 금액이 1원 미만인 경우에는 절상한다.")
+    orig = M._parse_document_text
+    M._parse_document_text = lambda r: doc
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            x = M.dart_parse_disclosure('', '20251121000372', '8,839', '2025-12-01')
+    finally:
+        M._parse_document_text = orig
+    assert (x['rfxg_floor'], x['rfxg_none']) == ('8,839', True), (x['rfxg_floor'], x['rfxg_none'])
+    print("  ✓ 플로어>행사가는 값 그대로 두고 확인만, 플로어 조정 근거 문구 점검, '시가하락 조정 없음' 인식")
 
 
 if __name__ == '__main__':
