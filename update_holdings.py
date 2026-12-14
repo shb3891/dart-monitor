@@ -128,6 +128,108 @@ def find_latest_holdings_file():
 
 
 # ============================================================
+# [펀드별 보유내역 → '펀드별보유' 탭]
+#   holdings/funds/YYMMDD_*.xlsx (펀드코드·펀드명 열이 있는 보유내역)에서 메자닌 채권 줄만 펀드별로 정리.
+#   봇 종목 조회의 '펀드별 보유'가 이 탭을 읽는다. 로그에는 건수만 남긴다(공개 레포).
+# ============================================================
+FUNDS_DIR = os.path.join(HOLDINGS_DIR, 'funds')
+SHEET_FUNDS = '펀드별보유'
+FUNDS_HEADER = ['기준일', 'ISIN', '예탁원종목코드', '종목명', '펀드코드', '펀드명', '약칭',
+                '액면(억)', '취득가(억)', '평가액(억)']
+_FUND_PREFIX = (('국민성장코스닥벤처', '국민성장코벤'), ('코스닥벤처', '코벤 '), ('공모주메자닌', '공모주메자닌 '),
+                ('메자닌코벤', '메자닌코벤 '), ('멀티메자닌', '멀티메자닌 '), ('하이일드채권', '하이일드 '))
+
+
+def fund_short_name(name):
+    """'수성코스닥벤처D5' → '코벤 D5', '수성메자닌코벤SN5' → '메자닌코벤 SN5' (권리현황 표기와 같게)"""
+    s = re.sub(r'^수성', '', str(name or '').strip())
+    for a, b in _FUND_PREFIX:
+        if s.startswith(a):
+            return (b + s[len(a):]).strip()
+    return s
+
+
+def find_latest_fund_file():
+    files = [f for p in ('*.xlsx', '*.xls') for f in glob.glob(os.path.join(FUNDS_DIR, p))
+             if not os.path.basename(f).startswith('~$')]
+    if not files:
+        return None
+    files.sort(key=lambda f: (_date_key_from_name(f), os.path.getmtime(f)), reverse=True)
+    return files[0]
+
+
+def build_fund_rows(df, base_date=''):
+    """펀드별 보유내역 DataFrame → 탭 줄 목록 (ISIN 순, 같은 ISIN 안에서는 액면 큰 순)"""
+    need = [c for c in ('펀드명', '종목코드', '종목명', '수량') if c not in df.columns]
+    if need:
+        raise ValueError(f"필수 열 없음: {need}")
+    df = df[df['종목코드'].notna()].copy()
+    df['종목코드'] = df['종목코드'].astype(str).str.strip().str.upper()
+    df = df[df['종목코드'].str.startswith('KR')]
+    if '자산' in df.columns:
+        is_bond = df['자산'].astype(str).str.strip().eq('채권')
+        mezz = df['종목명'].astype(str).str.contains(r'\d+\s*(?:CB|EB|BW)', regex=True)
+        kind = df['종류'].astype(str).str.strip().eq('사모회사채') if '종류' in df.columns else False
+        df = df[is_bond & (kind | mezz)]
+    for c in ('수량', '취득가', '시가평가액', '평가액'):
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors='coerce').fillna(0)
+    df = df[df['수량'] > 0]
+    if not base_date and '일자' in df.columns:
+        d = pd.to_datetime(df['일자'], errors='coerce').dropna()
+        base_date = d.max().strftime('%Y-%m-%d') if len(d) else ''
+    ev_col = '시가평가액' if '시가평가액' in df.columns else ('평가액' if '평가액' in df.columns else None)
+    keys = ['종목코드', '펀드코드' if '펀드코드' in df.columns else '펀드명']
+    out = []
+    for (isin, _), g in df.groupby(keys, sort=False):
+        f = g.iloc[0]
+        dep = str(f.get('예탁원종목코드', '') or '').strip()
+        dep = '' if dep.lower() == 'nan' else dep.upper()
+        out.append([base_date, isin, dep, str(f['종목명']).strip(),
+                    str(f.get('펀드코드', '') or '').strip(), str(f['펀드명']).strip(), fund_short_name(f['펀드명']),
+                    float(round(g['수량'].sum() / 1e8, 2)),
+                    float(round(g['취득가'].sum() / 1e8, 2)) if '취득가' in g.columns else '',
+                    float(round(g[ev_col].sum() / 1e8, 2)) if ev_col else ''])
+    out.sort(key=lambda r: (r[1], -r[7], r[6]))
+    return out
+
+
+def update_fund_sheet(sh, agg_file=None):
+    path = find_latest_fund_file()
+    if not path:
+        return
+    print(f"\n🏦 펀드별 보유: {os.path.basename(path)}")
+    if agg_file and _date_key_from_name(path) != _date_key_from_name(agg_file):
+        print("  ⚠ 펀드별 파일과 합계 보유내역 파일의 날짜가 다름 (그대로 진행)")
+    try:
+        rows = build_fund_rows(pd.read_excel(path))
+    except Exception as e:
+        print(f"  ⚠ 펀드별 보유내역 읽기 실패 ({type(e).__name__}) → 탭 그대로 둠")
+        return
+    if not rows:
+        print("  ⚠ 메자닌 줄이 없음 → 탭 그대로 둠")
+        return
+    try:
+        ws = sh.worksheet(SHEET_FUNDS)
+    except Exception:
+        ws = sh.add_worksheet(title=SHEET_FUNDS, rows=len(rows) + 50, cols=len(FUNDS_HEADER))
+    values = [FUNDS_HEADER] + rows
+    if ws.row_count < len(values) + 5:
+        ws.add_rows(len(values) + 50 - ws.row_count)
+    if ws.col_count < len(FUNDS_HEADER):
+        ws.add_cols(len(FUNDS_HEADER) - ws.col_count)
+    ws.batch_clear([f'A2:J{ws.row_count}'])
+    ws.update(values, range_name=f'A1:J{len(values)}', value_input_option='RAW')
+    try:
+        ws.freeze(rows=1)
+        ws.format('A1:J1', {'textFormat': {'bold': True}, 'horizontalAlignment': 'CENTER',
+                            'backgroundColor': {'red': 0.85, 'green': 0.9, 'blue': 0.95}})
+    except Exception:
+        pass
+    print(f"  ✅ {len({r[1] for r in rows})}종목 · {len({r[4] or r[5] for r in rows})}개 펀드 · {len(rows)}줄")
+
+
+# ============================================================
 # [보유내역 xlsx 파싱]
 # ============================================================
 def parse_holdings_xlsx(filepath):
@@ -596,6 +698,10 @@ def main():
         print(f"  ⚠ 변동이력 기록 실패 (계속 진행): {e}")
     send_alerts(cmp_['matched'], cmp_['renamed'], cmp_['new_isins'], deleted, new_holdings,
                 blocked_reason=blocked_reason)
+    try:
+        update_fund_sheet(sh, filepath)
+    except Exception as e:
+        print(f"  ⚠ 펀드별보유 탭 갱신 실패 ({type(e).__name__}) → 다음 업로드 때 다시 시도")
     print("\n🏁 완료!")
 
 
