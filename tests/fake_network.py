@@ -7,7 +7,8 @@ spec 키:
   coupon, ytm, price, floor, xb, xe, puts[(시작,종료,지급,율)], calls[(시작,종료,지급,율)], call_ratio,
   corp_code, stock_code
   seibro_fail(True면 SEIBRO 기본정보 실패), doc_hosu(공시 본문 회차를 일부러 다르게), no_doc(공시 없음),
-  doc_fail(본문 다운로드 실패), extra_docs([(hosu, issu)] 같은 발행사의 다른 회차 공시)
+  doc_fail(본문 다운로드 실패), extra_docs([(hosu, issu)] 같은 발행사의 다른 회차 공시),
+  no_xrc_price(SEIBRO가 행사가를 빈 값으로 줌), adj_list_fail(발행사 전체 공시 목록 조회 실패)
 """
 import io
 import json
@@ -137,7 +138,7 @@ class World:
                                  'ISSU_DT': _ymd(s['issu']), 'XPIR_DT': _ymd(s['xpir']),
                                  'COUPON_RATE': s.get('coupon', '0')}])
         if api == 'getXrcStkStatInfo':
-            r = {'XRC_PRICE': str(s.get('price', '10000')).replace(',', '')}
+            r = {'XRC_PRICE': '' if s.get('no_xrc_price') else str(s.get('price', '10000')).replace(',', '')}
             if s['type'] == 'EB':
                 r.update({'XRC_STK_ISIN': f"KR7{s.get('target_code', '005930')}003",
                           'STK_SECN_NM': s.get('target_name', '삼성전자')})
@@ -159,6 +160,8 @@ class World:
         corp = params.get('corp_code')
         bgn, end = params.get('bgn_de', '00000000'), params.get('end_de', '99999999')
         items = [i for i in self.lists.get(corp, []) if bgn <= i['rcept_dt'] <= end]
+        if params.get('pblntf_ty') != 'B' and any(s.get('adj_list_fail') for s in self.by_corp.get(corp, [])):
+            return json.dumps({'status': '800', 'message': '시스템 점검'})
         if params.get('pblntf_ty') == 'B':
             items = [i for i in items if '주요사항보고서' in i['report_nm']]
         return json.dumps({'status': '000' if items else '013', 'list': items})

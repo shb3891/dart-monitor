@@ -2418,6 +2418,11 @@ def get_mezzanine_data(isin, existing_row):
 
     exercise = parse_exercise_info(lookup) if API_STOCK_APPROVED else {
         'xrc_price': '', 'xrc_begin': '', 'xrc_end': '', 'xrc_stk_isin': '', 'xrc_stk_name': ''}
+    if not exercise.get('xrc_price') and _adj_n(_cell(existing_row or [], 8)):
+        # SEIBRO가 행사가를 일시적으로 빈 값으로 주면 가액조정·플로어 계산의 기준이 사라져
+        # 낮아진 플로어가 발행 당시 값으로 되돌아간다(대동기어 6CB) → 시트의 현재 행사가로 계산
+        exercise['xrc_price'] = _cell(existing_row, 8)
+        print(f"  ↳ SEIBRO 행사가 없음 → 시트 행사가 {exercise['xrc_price']} 기준으로 계산")
 
     target_stock_code = ''
     target_corp_name = ''
@@ -2464,17 +2469,19 @@ def get_mezzanine_data(isin, existing_row):
                 print(f"  🔧 가액조정 공시 {len(events)}건 → 행사가 {xrc_price or '?'}→{a['price']}, "
                       f"플로어 {rfxg_floor or '?'}→{a['floor']}")
             xrc_price, rfxg_floor = a['price'], a['floor']
-            # DART 목록이 일시적으로 비어 오면(자본변동 공시를 못 봄) 병합·무상증자로 낮춘 플로어가 발행 당시 값으로
-            # 되돌아가 '플로어>행사가'가 된다 → 시트의 기존 플로어(행사가 이하)를 유지하고 다음 실행 때 다시 계산
-            old_floor = _adj_n(_cell(existing_row or [], 9))
-            P_, F_ = _adj_n(xrc_price), _adj_n(rfxg_floor)
-            if (not events and not caps and P_ and F_ and F_ > P_ * 1.001
-                    and old_floor and old_floor <= P_ * 1.001):
-                print(f"  ↺ 플로어 {rfxg_floor}가 행사가보다 높게 계산됨(조정·자본변동 공시 목록 비어 옴) "
-                      f"→ 기존 플로어 {_cell(existing_row, 9)} 유지")
-                rfxg_floor = _cell(existing_row, 9)
         else:
             print("  ℹ 가액조정 공시 목록 조회 실패 (SEIBRO 값 사용)")
+    # 플로어는 행사가보다 높을 수 없다(조정 공시를 반영하면 계산값은 늘 행사가 이하).
+    # 그런데도 높게 나오면 DART 목록·SEIBRO가 일시적으로 비어 와서 병합·무상증자·할인발행으로 낮춘 플로어가
+    # 발행 당시 값으로 되돌아간 것 → 시트의 기존 플로어(행사가 이하)를 유지하고 다음 실행 때 다시 계산
+    old_floor = _adj_n(_cell(existing_row or [], 9))
+    P_, F_ = _adj_n(xrc_price), _adj_n(rfxg_floor)
+    if P_ and F_ and F_ > P_ * 1.001 and old_floor and old_floor <= P_ * 1.001:
+        print(f"  ↺ 플로어 {rfxg_floor}가 행사가 {xrc_price}보다 높게 계산됨(공시 목록·SEIBRO 일시 누락) "
+              f"→ 기존 플로어 {_cell(existing_row, 9)} 유지")
+        adj['notes'] = list(adj['notes']) + [
+            f"플로어 계산값 {rfxg_floor} > 행사가 {xrc_price}(공시 목록·SEIBRO 일시 누락) → 기존 플로어 {_cell(existing_row, 9)} 유지"]
+        rfxg_floor = _cell(existing_row, 9)
 
     final_xrc_begin = dart_data.get('xrc_begin_dart') or exercise['xrc_begin']
     final_xrc_end = dart_data.get('xrc_end_dart') or exercise['xrc_end']
