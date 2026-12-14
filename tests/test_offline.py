@@ -702,6 +702,40 @@ def test_fund_holdings():
     print("  ✓ 펀드별 보유내역 → 펀드별보유 탭")
 
 
+def test_put_table_formats():
+    """PUT 표 날짜가 '2027년 01월 04일' 형식이거나 차수 열이 없어도 표로 읽고 '추정'으로 만들지 않는다"""
+    head = ('1. 사채의 종류 회차 5 종류 무기명식 이권부 무보증 사모 전환사채 사채만기일 2030년 03월 05일 '
+            '[조기상환청구권(Put Option)에 관한 사항] 본 사채의 사채권자는 본 사채의 발행일로부터 2년 되는 날인 '
+            '2027년 03월 05일 및 그 이후 매3개월에 해당되는 날에 조기상환을 청구할 수 있다. ')
+    texts = {
+        'ko_chasu': head + '조기상환 청구기간 구분 FROM TO 조기상환기일 조기상환수익률 '
+                    '1차 2027년 01월 04일 2027년 02월 03일 2027년 03월 05일 106.0900% '
+                    '2차 2027년 04월 06일 2027년 05월 06일 2027년 06월 05일 107.0267% ',
+        'ko_number': head + '조기상환청구기간 구분 From To 조기 상환일 조기 상환율 60일 전 30일전 '
+                     '1 2026년 08월 26일 2026년 09월 25일 2026년 10월 25일 110.4486% '
+                     '2 2026년 11월 26일 2026년 12월 26일 2027년 01월 25일 111.8292% ',
+        'no_chasu': head + '라. 조기상환 수익율 및 조기상환청구기간: 조기상환지급일 청구기간(From) 청구기간(To) 조기상환율 '
+                    '2027 년 10월 14일 2027년 08월 15일 2027년 09월 17일 100.0000% '
+                    '2028 년 01월 14일 2027년 11월 15일 2027년 12월 15일 100.0000% ',
+    }
+    want = {'ko_chasu': ('2027-01-04', '2027-02-03', '2027-03-05'),
+            'ko_number': ('2026-08-26', '2026-09-25', '2026-10-25'),
+            'no_chasu': ('2027-08-15', '2027-09-17', '2027-10-14')}
+    orig = M._parse_document_text
+    try:
+        for k, t in texts.items():
+            M._parse_document_text = lambda r, t=t: t
+            with contextlib.redirect_stdout(io.StringIO()):
+                r = M.dart_parse_disclosure('X', None)
+            ps = r['put_schedule']
+            assert len(ps) == 2 and not any(p.get('estimated') for p in ps), (k, ps)
+            assert (ps[0]['from_date'], ps[0]['to_date'], ps[0]['pay_date']) == want[k], (k, ps[0])
+    finally:
+        M._parse_document_text = orig
+    assert M._iso_dates('2027. 1. 4 / 2027-13-01 / 연 3.0%') == '2027-01-04 / 2027-13-01 / 연 3.0%'
+    print("  ✓ PUT 표 날짜 형식(한글 날짜·차수 없음)")
+
+
 if __name__ == '__main__':
     test_helpers()
     test_main_full_flow()
@@ -711,4 +745,5 @@ if __name__ == '__main__':
     test_holdings_safety()
     test_rights_report()
     test_fund_holdings()
+    test_put_table_formats()
     print("ALL OK")

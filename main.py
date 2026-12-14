@@ -1375,6 +1375,19 @@ def _months_or_years(n, unit):
     return int(n) * (12 if unit.startswith('년') else 1)
 
 
+_KO_DATE_RE = re.compile(r'(?<!\d)(\d{4})\s*(?:년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일|[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(\d{1,2})(?!\d))')
+
+
+def _iso_dates(text):
+    """'2027년 01월 04일', '2027. 1. 4', '2027.01.04', '2027-1-4' → '2027-01-04' (월·일 범위가 맞을 때만)"""
+    def rep(m):
+        y, mo, d = m.group(1), m.group(2) or m.group(4), m.group(3) or m.group(5)
+        if not (1 <= int(mo) <= 12 and 1 <= int(d) <= 31):
+            return m.group(0)
+        return f"{y}-{int(mo):02d}-{int(d):02d}"
+    return _KO_DATE_RE.sub(rep, text or '')
+
+
 def put_dates_from_narrative(clean):
     """서술형 PUT: '발행일로부터 N개월(년)이 되는 [날짜] 및 (그) 이후 매 K개월에 해당되는 날'
     → 조기상환 지급기일 목록(만기 전까지). 청구기간은 알 수 없어 빈칸, 'estimated' 표시.
@@ -1590,8 +1603,11 @@ def dart_parse_disclosure(correction_rcept_no, original_rcept_no, xrc_price='', 
                        '전환에 관한 사항', '가) 사채의 종류', '나) 사채의 종류',
                        '기타 투자판단', '기타 특약사항', '기타사항', '제6조', '제7조']
     PUT_ROW = re.compile(
-        r'(\d{1,2})\s*차\s+(\d{4}-\d{2}-\d{2})\s+(\d{4}-\d{2}-\d{2})\s+(\d{4}-\d{2}-\d{2})'
+        r'(?<![\d.\-])(\d{1,2})\s*(?:회\s*)?차?\s+(\d{4}-\d{2}-\d{2})\s+(\d{4}-\d{2}-\d{2})\s+(\d{4}-\d{2}-\d{2})'
         r'(?:\s+(\d{2,3}\.\d{1,6}))?')
+    # 차수 열이 없는 표: '지급일 청구시작 청구종료 조기상환율%' (예: 2027-10-14 2027-08-15 2027-09-17 100.0000%)
+    PUT_ROW_NOCHASU = re.compile(
+        r'(\d{4}-\d{2}-\d{2})\s+(\d{4}-\d{2}-\d{2})\s+(\d{4}-\d{2}-\d{2})\s+(\d{2,3}\.\d{1,6})\s*%')
 
     def _put_section(clean, put_idx):
         put_end = put_idx + 8000
@@ -1607,7 +1623,9 @@ def dart_parse_disclosure(correction_rcept_no, original_rcept_no, xrc_price='', 
         starts = sorted({m.start() for kw in PUT_ANCHORS for m in re.finditer(re.escape(kw), clean)})
         for put_idx in starts:
             schedule, seen_chasu = [], set()
-            for m in PUT_ROW.findall(_put_section(clean, put_idx)):
+            # 표 날짜가 '2027년 01월 04일'·'2027.01.04' 형식인 공시도 있다 → 'YYYY-MM-DD'로 맞춘 뒤 '1차 날짜 날짜 날짜' 행을 찾는다
+            #   (아래 2순위 '날짜 3개씩 묶기'는 표가 아닌 문장 날짜까지 묶을 수 있어 원래 형식 그대로 둔다)
+            for m in PUT_ROW.findall(_iso_dates(_put_section(clean, put_idx))):
                 chasu = int(m[0])
                 if chasu in seen_chasu:
                     continue
@@ -1618,6 +1636,20 @@ def dart_parse_disclosure(correction_rcept_no, original_rcept_no, xrc_price='', 
                                  'pay_date': d3, 'rate': m[4] if m[4] else ''})
             if schedule:
                 schedule.sort(key=lambda x: x['chasu'])
+                return schedule
+        for put_idx in starts:
+            rows = PUT_ROW_NOCHASU.findall(_iso_dates(_put_section(clean, put_idx)))
+            if len(rows) >= 2:
+                schedule, seen = [], set()
+                for m in rows:
+                    d1, d2, d3 = sorted(m[:3])
+                    if d3 in seen:
+                        continue
+                    seen.add(d3)
+                    schedule.append({'from_date': d1, 'to_date': d2, 'pay_date': d3, 'rate': m[3]})
+                schedule.sort(key=lambda x: x['pay_date'])
+                for i, p in enumerate(schedule, start=1):
+                    p['chasu'] = i
                 return schedule
         for put_idx in starts:
             put_section = _put_section(clean, put_idx)
