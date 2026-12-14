@@ -1071,9 +1071,8 @@ def apply_adjustments(seibro_price, base_floor, no_floor, events, capital_dates,
         else:
             out['checks'].append(f"행사가 SEIBRO {seibro_price} ≠ 최근 조정공시 {_won(last['post'])}({last['date']})")
     floor = price if no_floor else cur_floor()
-    if floor and floor > price * 1.0006:
-        out['checks'].append(f"플로어 계산값 {_won(floor)} > 행사가 → 행사가로 맞춤")
-        floor = price
+    # 플로어가 행사가보다 높게 나와도 깎지 않는다: 계약에 따라 할인발행·무상증자로 행사가가 리픽싱 한도 밑으로
+    # 내려가도 한도는 그대로일 수 있다. 값은 계산대로 두고 Y열 '플로어>행사가' 확인으로 알린다.
     out['price'] = _won(price)
     out['floor'] = _won(floor) if floor else base_floor
     if out['capital'] and not no_floor and out['floor'] != base_floor:
@@ -2452,6 +2451,7 @@ def get_mezzanine_data(isin, existing_row):
     # v3.1 가액조정 공시(리픽싱·병합·분할·무상증자·할인발행) 반영 → 현재 행사가액·플로어
     xrc_price, rfxg_floor = exercise.get('xrc_price', ''), dart_data['rfxg_floor']
     adj = {'notes': [], 'checks': [], 'capital': False, 'n': 0}
+    blind = ''      # 이번 실행에 가액조정 정보가 빠졌으면 그 이유 (→ 시트의 기존 값을 건드리지 않는다)
     if API_DART and issuer_corp_code and hosu and _is_date(issu_dt):
         try:
             hist = fetch_adjust_history(issuer_corp_code, issu_dt, hosu, dart_data.get('init_price', ''))
@@ -2460,6 +2460,10 @@ def get_mezzanine_data(isin, existing_row):
             print(f"  ⚠ 가액조정 공시 조회 오류: {e}")
         if hist is not None:
             events, caps = hist
+            S0, I0 = _adj_n(xrc_price), _adj_n(dart_data.get('init_price', ''))
+            if not events and not caps and S0 and I0 and abs(S0 - I0) > I0 * 0.001:
+                # 행사가는 최초가에서 바뀌었는데(리픽싱·증자·병합 등) 그 근거 공시가 이번 목록에 없다
+                blind = f"행사가 {xrc_price}≠최초가 {dart_data.get('init_price')}인데 조정·자본변동 공시를 못 찾음"
             a = apply_adjustments(xrc_price, rfxg_floor, dart_data.get('rfxg_none', False), events, caps,
                                   TODAY, dart_data.get('init_price', ''), issu_dt)
             adj.update(notes=a['notes'], checks=a['checks'], capital=a['capital'], n=len(events),
@@ -2470,18 +2474,23 @@ def get_mezzanine_data(isin, existing_row):
                       f"플로어 {rfxg_floor or '?'}→{a['floor']}")
             xrc_price, rfxg_floor = a['price'], a['floor']
         else:
-            print("  ℹ 가액조정 공시 목록 조회 실패 (SEIBRO 값 사용)")
-    # 플로어는 행사가보다 높을 수 없다(조정 공시를 반영하면 계산값은 늘 행사가 이하).
-    # 그런데도 높게 나오면 DART 목록·SEIBRO가 일시적으로 비어 와서 병합·무상증자·할인발행으로 낮춘 플로어가
-    # 발행 당시 값으로 되돌아간 것 → 시트의 기존 플로어(행사가 이하)를 유지하고 다음 실행 때 다시 계산
-    old_floor = _adj_n(_cell(existing_row or [], 9))
-    P_, F_ = _adj_n(xrc_price), _adj_n(rfxg_floor)
-    if P_ and F_ and F_ > P_ * 1.001 and old_floor and old_floor <= P_ * 1.001:
-        print(f"  ↺ 플로어 {rfxg_floor}가 행사가 {xrc_price}보다 높게 계산됨(공시 목록·SEIBRO 일시 누락) "
-              f"→ 기존 플로어 {_cell(existing_row, 9)} 유지")
-        adj['notes'] = list(adj['notes']) + [
-            f"플로어 계산값 {rfxg_floor} > 행사가 {xrc_price}(공시 목록·SEIBRO 일시 누락) → 기존 플로어 {_cell(existing_row, 9)} 유지"]
-        rfxg_floor = _cell(existing_row, 9)
+            blind = '가액조정 공시 목록 조회 실패'
+            print("  ℹ 가액조정 공시 목록 조회 실패")
+    # 정보가 빠진 실행(공시 목록 조회 실패, 또는 행사가가 바뀐 근거 공시가 이번엔 안 보임)에서는
+    # 병합·증자·할인발행으로 조정해 둔 시트 값이 발행 당시 값으로 되돌아갈 수 있다 → 시트의 기존 값 유지.
+    # (플로어와 행사가의 크기 비교로 판단하지 않는다: 계약에 따라 플로어가 행사가보다 높을 수도 있음)
+    if blind:
+        old_p, old_f = _cell(existing_row or [], 8), _cell(existing_row or [], 9)
+        kept = []
+        if old_f and old_f != rfxg_floor:
+            kept.append(f"플로어 {old_f}(계산값 {rfxg_floor or '빈칸'})")
+            rfxg_floor = old_f
+        if hist is None and old_p and old_p != xrc_price:
+            kept.append(f"행사가 {old_p}(SEIBRO {xrc_price or '빈칸'})")
+            xrc_price = old_p
+        if kept:
+            print(f"  ↺ {blind} → 기존 {', '.join(kept)} 유지")
+            adj['notes'] = list(adj['notes']) + [f"{blind} → 기존 {', '.join(kept)} 유지"]
 
     final_xrc_begin = dart_data.get('xrc_begin_dart') or exercise['xrc_begin']
     final_xrc_end = dart_data.get('xrc_end_dart') or exercise['xrc_end']
@@ -2913,8 +2922,8 @@ def check_row(v, r, dup_count=1, kept=None):
     elif price and init and v[3] in ('CB', 'BW') and (price > init * 1.05 or price < init * 0.45):
         # 리픽싱만으로는 최초가의 약 50~100% 범위를 벗어나기 어렵다 → 주식병합·분할·무상증자 등 추정
         checks.append(f'자본변동 추정(공시 최초가 {r["init_price"]}→현재 {v[8]}): 플로어가 발행 당시 기준일 수 있음')
-    elif price and floor and floor > price:
-        checks.append('플로어>행사가(자본변동 조정 여부 확인)')
+    if price and floor and floor > price * 1.0006:
+        checks.append('플로어>행사가(계약상 한도가 그대로인 경우인지, 자본변동 조정 누락인지 확인)')
     if not v[8]:
         checks.append('행사가액 없음')
     if r.get('put_estimated') == 'pay_only':

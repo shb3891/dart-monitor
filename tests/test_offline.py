@@ -122,16 +122,20 @@ def build_main_case():
         base_spec('KR6121212K12', '리픽싱전자', 9, '00000011', '121210', price='10,000', floor='7,000',
                   adjust=[('2025-10-20', '10,000', '8,000', '시가하락에 따른 전환가액의 조정', '2025-10-18'),
                           ('2026-03-02', '8,000', '40,000', '주식병합에 따른 전환가액 조정', '2026-03-02')]),
-        # 무상증자로 낮아진 플로어(시트 9,178)인데 이번엔 조정·자본변동 공시 목록이 비어 옴 → 기존 플로어 유지
-        base_spec('KR6141414M14', '병합기어', 6, '00000013', '141410', price='10,797', floor='13,220'),
+        # 무상증자로 낮아진 플로어(시트 9,178)인데 이번엔 조정·자본변동 공시 목록이 비어 옴
+        # (SEIBRO 행사가 10,797 ≠ 최초가 15,552 → 근거 공시가 빠진 실행) → 기존 플로어 유지
+        base_spec('KR6141414M14', '병합기어', 6, '00000013', '141410', price='15,552', seibro_price='10,797',
+                  floor='13,220', issu='2025-10-24'),
+        # 정보가 다 있는 실행(행사가=최초가, 조정 공시 없음): 시트 플로어가 달라도 공시 값으로 고친다
+        base_spec('KR6181818R18', '정상기어', 2, '00000017', '181810', price='10,000', floor='7,000'),
         # SEIBRO가 행사가를 빈 값으로 줌: 무상증자 공시가 보이면 시트 행사가로 플로어 계산, 안 보이면 기존 플로어 유지
         base_spec('KR6151515N15', '빈값기어', 6, '00000014', '151510', price='15,552', floor='13,220',
                   issu='2025-10-24', no_xrc_price=True),
         base_spec('KR6161616P16', '빈값기어둘', 6, '00000015', '161610', price='15,552', floor='13,220',
                   issu='2025-10-24', no_xrc_price=True),
         # 발행사 공시 목록 조회 자체가 실패(SEIBRO 행사가는 정상) → 기존 플로어 유지
-        base_spec('KR6171717Q17', '목록실패기어', 6, '00000016', '171710', price='10,797', floor='13,220',
-                  issu='2025-10-24', adj_list_fail=True),
+        base_spec('KR6171717Q17', '목록실패기어', 6, '00000016', '171710', price='15,552', seibro_price='10,797',
+                  floor='13,220', issu='2025-10-24', adj_list_fail=True),
         # 비상장 발행사 EB: 발행결정 공시 없음 → manual_terms.json
         base_spec('KR6131313L13', '비상장홀딩스', 1, '00000012', '', type='EB', no_doc=True,
                   target_code='005930', target_name='삼성전자'),
@@ -191,7 +195,8 @@ def build_main_case():
               row(name='병합기어', isin='KR6141414M14', hosu='6', type='CB', price='10,797', floor='9,178', ab='2'),
               row(name='빈값기어', isin='KR6151515N15', hosu='6', type='CB', price='10,797', floor='13,220', ab='2'),
               row(name='빈값기어둘', isin='KR6161616P16', hosu='6', type='CB', price='10,797', floor='9,178', ab='2'),
-              row(name='목록실패기어', isin='KR6171717Q17', hosu='6', type='CB', price='10,797', floor='9,178', ab='2'),
+              row(name='목록실패기어', isin='KR6171717Q17', hosu='6', type='CB', price='9,999', floor='9,178', ab='2'),
+              row(name='정상기어', isin='KR6181818R18', hosu='2', type='CB', price='10,000', floor='6,500', ab='2'),
               ]
     ws = FakeWorksheet('포트폴리오', values, rows=200, cols=30)
     return ws, world, tmp_isin
@@ -288,8 +293,11 @@ def test_main_full_flow():
     e2 = find(ws, 'KR6161616P16')[0]
     assert (e2[8], e2[9]) == ('10,797', '9,178'), f"SEIBRO 행사가 빈 값인데 플로어가 되돌아감: {e2[8]} / {e2[9]}"
     e3 = find(ws, 'KR6171717Q17')[0]
-    assert (e3[8], e3[9]) == ('10,797', '9,178'), f"공시 목록 조회 실패인데 플로어가 되돌아감: {e3[8]} / {e3[9]}"
-    assert '기존 플로어 9,178 유지' in e3[24] and '플로어>행사가' not in e3[24], e3[24]
+    assert (e3[8], e3[9]) == ('9,999', '9,178'), f"공시 목록 조회 실패인데 시트 값이 바뀜: {e3[8]} / {e3[9]}"
+    assert '목록 조회 실패' in e3[24] and '기존 플로어 9,178' in e3[24] and '행사가 9,999' in e3[24], e3[24]
+    ok = find(ws, 'KR6181818R18')[0]
+    assert (ok[8], ok[9]) == ('10,000', '7,000'), f"정보가 다 있는데 공시 플로어로 안 고침: {ok[8]} / {ok[9]}"
+    assert '유지' not in ok[24], ok[24]
 
     s_rows = sched.get_all_values()[1:]
     assert any(r[0] == 'KR6131313L13' and r[2] == '풋옵션' for r in s_rows), "수동 PUT 일정이 풋콜스케줄에 없음"
@@ -833,6 +841,20 @@ def test_refix_rules():
     print("  ✓ 리픽싱 조항·일정 (형식 6종, 월말, 이자지급일 오탐, 정정으로 리픽싱 삭제, Y열 점검, 공시 목록 누적)")
 
 
+def test_floor_above_price():
+    """플로어가 행사가보다 높게 나와도 깎지 않고 Y열 확인으로만 알린다(계약상 한도가 그대로일 수 있음)."""
+    # 할인발행으로 행사가 10,000→7,500(공시 하한 8,000은 그대로)
+    ev = [{'date': '2026-03-02', 'pre': 10000.0, 'post': 7500.0, 'market': False, 'floor': 8000.0}]
+    a = M.apply_adjustments('7,500', '7,000', False, ev, [], '2026-12-14', '10,000', '2025-04-18')
+    assert (a['price'], a['floor']) == ('7,500', '8,000'), a
+    assert not any('행사가로 맞춤' in c for c in a['checks']), a['checks']
+    v = [''] * 30
+    v[3], v[4], v[5], v[8], v[9] = 'CB', '2025-04-18', '2030-04-18', '7,500', '8,000'
+    _, checks = M.check_row(v, {'adj_capital': True, 'init_price': '10,000', 'doc_status': 'verified'})
+    assert any('플로어>행사가' in c for c in checks), checks
+    print("  ✓ 플로어>행사가는 값 그대로 두고 확인만")
+
+
 if __name__ == '__main__':
     test_helpers()
     test_main_full_flow()
@@ -844,4 +866,5 @@ if __name__ == '__main__':
     test_fund_holdings()
     test_put_table_formats()
     test_refix_rules()
+    test_floor_above_price()
     print("ALL OK")
