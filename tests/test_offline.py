@@ -129,6 +129,9 @@ def build_main_case():
                   issu='2025-10-24', no_xrc_price=True),
         base_spec('KR6161616P16', '빈값기어둘', 6, '00000015', '161610', price='15,552', floor='13,220',
                   issu='2025-10-24', no_xrc_price=True),
+        # 발행사 공시 목록 조회 자체가 실패(SEIBRO 행사가는 정상) → 기존 플로어 유지
+        base_spec('KR6171717Q17', '목록실패기어', 6, '00000016', '171710', price='10,797', floor='13,220',
+                  issu='2025-10-24', adj_list_fail=True),
         # 비상장 발행사 EB: 발행결정 공시 없음 → manual_terms.json
         base_spec('KR6131313L13', '비상장홀딩스', 1, '00000012', '', type='EB', no_doc=True,
                   target_code='005930', target_name='삼성전자'),
@@ -188,6 +191,7 @@ def build_main_case():
               row(name='병합기어', isin='KR6141414M14', hosu='6', type='CB', price='10,797', floor='9,178', ab='2'),
               row(name='빈값기어', isin='KR6151515N15', hosu='6', type='CB', price='10,797', floor='13,220', ab='2'),
               row(name='빈값기어둘', isin='KR6161616P16', hosu='6', type='CB', price='10,797', floor='9,178', ab='2'),
+              row(name='목록실패기어', isin='KR6171717Q17', hosu='6', type='CB', price='10,797', floor='9,178', ab='2'),
               ]
     ws = FakeWorksheet('포트폴리오', values, rows=200, cols=30)
     return ws, world, tmp_isin
@@ -283,6 +287,9 @@ def test_main_full_flow():
     assert (e1[8], e1[9]) == ('10,797', '9,178'), f"SEIBRO 행사가 빈 값 + 무상증자: {e1[8]} / {e1[9]}"
     e2 = find(ws, 'KR6161616P16')[0]
     assert (e2[8], e2[9]) == ('10,797', '9,178'), f"SEIBRO 행사가 빈 값인데 플로어가 되돌아감: {e2[8]} / {e2[9]}"
+    e3 = find(ws, 'KR6171717Q17')[0]
+    assert (e3[8], e3[9]) == ('10,797', '9,178'), f"공시 목록 조회 실패인데 플로어가 되돌아감: {e3[8]} / {e3[9]}"
+    assert '기존 플로어 9,178 유지' in e3[24] and '플로어>행사가' not in e3[24], e3[24]
 
     s_rows = sched.get_all_values()[1:]
     assert any(r[0] == 'KR6131313L13' and r[2] == '풋옵션' for r in s_rows), "수동 PUT 일정이 풋콜스케줄에 없음"
