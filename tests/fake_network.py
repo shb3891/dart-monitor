@@ -119,8 +119,11 @@ class World:
         for corp, acts in self.capital.items():
             for a in acts:
                 n += 1
+                rno = f"2026{n:010d}"
                 self.lists.setdefault(corp, []).append(
-                    {'report_nm': a['report_nm'], 'rcept_no': f"2026{n:010d}", 'rcept_dt': a['rcept_dt']})
+                    {'report_nm': a['report_nm'], 'rcept_no': rno, 'rcept_dt': a['rcept_dt']})
+                if a.get('text'):
+                    self.docs[rno] = a['text']      # 자본변동 결정 공시 본문(병합·분할·무상증자 비율)
         self.calls = {'seibro': 0, 'dart': 0}
 
     # SEIBRO

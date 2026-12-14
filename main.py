@@ -881,6 +881,126 @@ def _fetch_document_text(rcept_no):
 #      조정되면 같은 비율로 조정된다(표준 약관: '발행 당시 전환가액(…이미 조정한 경우 이를 감안한 가격)의 70%').
 #      공시에 조정 한도가 적혀 있으면 그 값이 우선이고, 시가하락 조정이 한도에 닿았으면 그 값이 곧 한도다.
 ADJ_NUM = r'([0-9][0-9,]*(?:\.[0-9]+)?)'
+CAP_RATIO_TITLE_RE = re.compile(r'주식병합결정|주식분할결정|무상증자결정|유무상증자결정|감자결정')
+_CAP_D = r'(\d{4})\s*(?:-|\.|년)\s*(\d{1,2})\s*(?:-|\.|월)\s*(\d{1,2})\s*일?'
+
+
+def _cap_last_date(t, label):
+    """'<label> 날짜' 중 마지막(정정 공시는 정정표 뒤 본문이 마지막) → YYYY-MM-DD"""
+    out = ''
+    for m in re.finditer(label + r'\s*' + _CAP_D, t or ''):
+        out = f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    return out
+
+
+def _cap_shares(sec, label):
+    """'<label> 보통주식 (주) X 기타주식 (주) Y' → X+Y (종류주식 포함 발행주식총수)"""
+    m = re.search(label + r'\s*(?:\(\s*주\s*\))?\s*보통\s*주식\s*\(?\s*주\s*\)?\s*([0-9,]+)\s*'
+                  r'(?:(?:기타|종류)\s*주식\s*\(?\s*주\s*\)?\s*([0-9,]+|-))?', sec)
+    if not m:
+        return None
+    return (_adj_n(m.group(1)) or 0) + (_adj_n(m.group(2)) or 0)
+
+
+def parse_capital_doc(text, title=''):
+    """자본변동 결정 공시 → {'kind', 'ratio'(가액에 곱할 비율), 'date'(효력·기준일), 'decided', 'exact'} 또는 None.
+    병합·분할: 1주당 가액 변경 비율 / 무상증자: A/(A+B) / 유무상증자: 유상(할인율로 시가 역산, 근사)×무상 /
+    감자: 감자 전/후 주식수 (자기주식 소각·유상감자는 주당 가치 그대로라 None)."""
+    title = re.sub(r'\s+', '', title or '')
+    if not text or re.search(r'자회사|종속회사', title):
+        return None
+    t = re.sub(r'\s+', ' ', text)
+    decided = _cap_last_date(t, r'이사회\s*결의일\s*(?:\(\s*결정일\s*\))?')
+    if re.search(r'주식병합결정|주식분할결정', title):
+        m = None
+        for m in re.finditer(r'(?:병합|분할)\s*전\s*(?:병합|분할)\s*후\s*1\s*주당\s*가액\s*\(\s*원\s*\)\s*([0-9,]+)\s+([0-9,]+)', t):
+            pass
+        a, b = (_adj_n(m.group(1)), _adj_n(m.group(2))) if m else (None, None)
+        if not a or not b:
+            return None
+        return {'kind': '병합' if '병합' in title else '분할', 'ratio': b / a,
+                'date': _cap_last_date(t, r'신주의\s*효력\s*발생일'), 'decided': decided, 'exact': True}
+    if '감자결정' in title:
+        if re.search(r'감자\s*방법\s*[^0-9]{0,30}(?:소각|유상)|이익\s*소각|자기\s*주식\s*(?:\(\s*보통주\s*\)\s*)?[^.]{0,40}소각', t):
+            return None
+        m = None
+        for m in re.finditer(r'감자\s*전후\s*발행\s*주식수\s*구\s*분\s*감자\s*전\s*\(\s*주\s*\)\s*감자\s*후\s*\(\s*주\s*\)\s*'
+                             r'보통\s*주식\s*\(\s*주\s*\)\s*([0-9,]+)\s+([0-9,]+)', t):
+            pass
+        a, b = (_adj_n(m.group(1)), _adj_n(m.group(2))) if m else (None, None)
+        if not a or not b:
+            return None
+        return {'kind': '감자', 'ratio': a / b, 'date': _cap_last_date(t, r'감자\s*기준일'), 'decided': decided, 'exact': True}
+    if '유무상증자결정' in title:
+        i = t.rfind('유무상증자 결정')
+        body = t[i:] if i >= 0 else t
+        j = body.find('무상증자 1. 신주의 종류와 수')
+        up, mu = (body[:j], body[j:]) if j >= 0 else (body, '')
+        r_mu = None
+        if mu:
+            b2, a2 = _cap_shares(mu, r'1\.\s*신주의\s*종류와\s*수'), _cap_shares(mu, r'3\.\s*증자전\s*발행주식총수')
+            r_mu = a2 / (a2 + b2) if a2 and b2 else None
+        b1, a1 = _cap_shares(up, r'1\.\s*신주의\s*종류와\s*수'), _cap_shares(up, r'3\.\s*증자전\s*발행주식총수')
+        disc = re.search(r'할인율\s*(?:을|은|는|:)?\s*([0-9]{1,2}(?:\.[0-9]+)?)\s*%', t)
+        # 조정 산식 {A + B×(발행가/시가)}/(A+B): 시가는 '발행가 = 기준주가×(1-할인율)'로 역산(근사)
+        r_up = (a1 + b1 * (1 - float(disc.group(1)) / 100)) / (a1 + b1) if a1 and b1 and disc else None
+        return {'kind': '유무상', 'ratio': r_up * r_mu if r_up and r_mu else None,
+                'date': (_cap_last_date(mu, r'신주배정기준일') if mu else '') or _cap_last_date(up, r'납입일'),
+                'decided': decided, 'exact': False}
+    if '무상증자결정' in title:
+        i = t.rfind('결정 1. 신주의 종류와 수')
+        body = t[i:] if i >= 0 else t
+        b, a = _cap_shares(body, r'1\.\s*신주의\s*종류와\s*수'), _cap_shares(body, r'3\.\s*증자전\s*발행주식총수')
+        return {'kind': '무상', 'ratio': a / (a + b) if a and b else None,
+                'date': _cap_last_date(body, r'신주배정기준일'), 'decided': decided, 'exact': True}
+    return None
+
+
+def dedupe_cap_events(evs):
+    """같은 결정(종류·이사회결의일)의 원본·정정 공시 → 마지막(정정) 것만. evs: [(접수번호, 결과)]"""
+    best = {}
+    for rno, ev in sorted(evs, key=lambda x: x[0]):
+        if ev:
+            best[(ev['kind'], ev.get('decided') or ev.get('date'))] = ev
+    return sorted(best.values(), key=lambda e: e.get('date') or '')
+
+
+def expected_price(init, issu_dt, events, cap_events, today):
+    """마지막 조정 공시 가액(없으면 발행 당시 가액) × 그 뒤 효력이 생긴 자본변동 비율 → 공시로 계산한 현재 가액.
+    반환 (가액, 반영한 자본변동, 모두 정확한 비율인지) 또는 None"""
+    past = [e for e in events if e['date'] <= today]
+    base, bdate = (past[-1]['post'], past[-1]['date']) if past else (_adj_n(init), issu_dt)
+    caps = [c for c in cap_events if c.get('date') and bdate < c['date'] <= today]
+    if not base or not caps or any(not c.get('ratio') for c in caps):
+        return None
+    v = float(base)
+    for c in caps:
+        v = math.ceil(v * c['ratio'] - 1e-6)      # 조정 후 가액 원단위 미만 절상
+    return v, caps, all(c.get('exact') for c in caps)
+
+
+def reconcile_price(cur, src, init_price, issu_dt, events, cap_events, today):
+    """SEIBRO(없으면 시트) 행사가와 공시로 계산한 가액을 맞춰 본다.
+    - 1% 이내로 같음 → 그대로(SEIBRO가 공식 값)
+    - 행사가가 없거나 자본변동 반영 전 값(직전 공시 가액 그대로) → 공시 비율로 계산한 값
+    - 둘 다 아님 → SEIBRO 값(할인발행 등 공시에 없는 조정까지 반영된 것으로 봄)
+    반환 {'price', 'note'} 또는 None(바꿀 것 없음)"""
+    r = expected_price(init_price, issu_dt, events, cap_events, today)
+    if not r:
+        return None
+    E, used, exact = r
+    S = _adj_n(cur)
+    past = [e for e in events if e['date'] <= today]
+    base = past[-1]['post'] if past else _adj_n(init_price)
+    what = ', '.join(f"{c['kind']}({c['date']})" for c in used)
+    if S and abs(S - E) <= E * 0.01:
+        return None
+    if not S or (base and abs(S - base) <= max(1.0, base * 0.0006)):
+        why = f"{src} 행사가 {cur}는 {what} 반영 전 값" if S else "행사가 없음"
+        return {'price': _won(E), 'note': f"{why} → 공시 비율로 계산 {_won(E)}{'' if exact else '(근사)'}"}
+    return {'price': cur, 'note': f"공시로 계산한 값 {_won(E)}({what})과 다름 → {src} 값 {cur} 사용(공시에 없는 조정 반영 추정)"}
+
+
 RFXG_RESTATE_RE = re.compile(r'감안|조정된\s*(?:전환|행사|교환)?\s*가(?:액|격)|이미\s*(?:하향|상향)?\s*(?:또는\s*상향\s*)?조정'
                              r'|5\s*-\s*23\s*조')
 ADJ_TITLE_RE = re.compile(r'(?:전환|교환|행사)가액[가-힣ㆍ]*조정')
@@ -1069,7 +1189,7 @@ def apply_adjustments(seibro_price, base_floor, no_floor, events, capital_dates,
         if caps:
             scale(S / last['post'])
             out['notes'].append(f"{last['date']} 조정공시({_won(last['post'])}) 뒤 자본변동({caps[0]}) → "
-                                f"SEIBRO 행사가 {seibro_price} 사용")
+                                f"현재 행사가 {seibro_price} 사용")
         else:
             out['checks'].append(f"행사가 SEIBRO {seibro_price} ≠ 최근 조정공시 {_won(last['post'])}({last['date']})")
     floor = price if no_floor else cur_floor()
@@ -1141,16 +1261,13 @@ def dart_list_since(corp_code, bgn_de, max_pages=6, pblntf_ty=''):
     return items
 
 
-def fetch_adjust_history(corp_code, issu_dt, hosu, init_price=''):
-    """발행일 이후 가액조정 공시 → (이 회차 조정 이력, 자본변동 공시일 목록). 목록 조회 실패면 None."""
-    if not corp_code or not _is_date(issu_dt) or not str(hosu).isdigit():
-        return None
-    items = dart_list_since(corp_code, issu_dt.replace('-', ''))
+def _listed_with_cache(corp_code, bgn):
+    """발행사의 bgn 이후 공시 목록 + 실행 사이에 누적 보관한 가액조정·자본변동 공시. 목록 조회 실패면 None.
+    DART 목록이 일시적으로 비거나 일부만 와도 전에 본 공시를 놓치지 않는다(놓치면 낮아진 플로어·행사가가 되돌아감)."""
+    items = dart_list_since(corp_code, bgn)
     if items is None:
         return None
     note_rename_items(items)
-    # 가액조정·자본변동 공시 목록을 실행 사이에 누적 보관: DART 목록이 일시적으로 비거나 일부만 와도
-    # 전에 본 공시를 놓치지 않는다(놓치면 낮아진 플로어·행사가가 발행 당시 값으로 되돌아감)
     ck_list = f"{ADJ_PARSER_VER}:list:{corp_code}"
     rel = [{'rcept_no': it.get('rcept_no', ''), 'rcept_dt': it.get('rcept_dt', ''), 'report_nm': it.get('report_nm', '')}
            for it in items if ADJ_TITLE_RE.search(it.get('report_nm', '')) or ADJ_CAPITAL_RE.search(it.get('report_nm', ''))]
@@ -1160,30 +1277,62 @@ def fetch_adjust_history(corp_code, issu_dt, hosu, init_price=''):
         merged = rel + [x for x in kept if x.get('rcept_no') not in have]
         _ADJ_CACHE[ck_list] = merged
     seen = {it.get('rcept_no') for it in items}
+    return list(items) + [x for x in merged if x['rcept_no'] not in seen and x.get('rcept_dt', '') >= bgn]
+
+
+def _cached_doc(prefix, rno, parse):
+    ck = f"{ADJ_PARSER_VER}:{prefix}{rno}"
+    with _ADJ_LOCK:
+        parsed = _ADJ_CACHE.get(ck)
+    if parsed is None:
+        text = _fetch_document_text(rno)
+        if not text:
+            return None
+        parsed = parse(text)
+        with _ADJ_LOCK:
+            _ADJ_CACHE[ck] = parsed
+    return parsed
+
+
+def fetch_adjust_history(corp_code, issu_dt, hosu, init_price='', cap_corp=''):
+    """발행일 이후 가액조정 공시 → (이 회차 조정 이력, 자본변동 공시일 목록, 자본변동 비율 이벤트). 목록 조회 실패면 None.
+    cap_corp: 자본변동을 볼 회사(교환사채는 교환대상 회사). '' = 발행사, 'NONE' = 모름(자본변동 반영 안 함)."""
+    if not corp_code or not _is_date(issu_dt) or not str(hosu).isdigit():
+        return None
     bgn = issu_dt.replace('-', '')
-    items = list(items) + [x for x in merged if x['rcept_no'] not in seen and x.get('rcept_dt', '') >= bgn]
-    docs, caps = [], set()
+    items = _listed_with_cache(corp_code, bgn)
+    if items is None:
+        return None
+    if cap_corp in ('', corp_code):
+        cap_items = items
+    elif cap_corp == 'NONE':
+        cap_items = []
+    else:
+        cap_items = _listed_with_cache(cap_corp, bgn)
+        if cap_items is None:
+            return None
+    docs = []
     for it in items:
         nm = it.get('report_nm', '')
-        rdt = it.get('rcept_dt', '')
-        rdt = f"{rdt[:4]}-{rdt[4:6]}-{rdt[6:]}" if len(rdt) == 8 else rdt
-        if ADJ_CAPITAL_RE.search(nm) and '[첨부정정]' not in nm:
-            caps.add(rdt)
         if not ADJ_TITLE_RE.search(nm) or '전환주식' in nm:
             continue
+        rdt = it.get('rcept_dt', '')
+        rdt = f"{rdt[:4]}-{rdt[4:6]}-{rdt[6:]}" if len(rdt) == 8 else rdt
         rno = it.get('rcept_no', '')
-        ck = f"{ADJ_PARSER_VER}:{rno}"
-        with _ADJ_LOCK:
-            parsed = _ADJ_CACHE.get(ck)
-        if parsed is None:
-            text = _fetch_document_text(rno)
-            if not text:
-                continue
-            parsed = parse_adjust_doc(text)
-            with _ADJ_LOCK:
-                _ADJ_CACHE[ck] = parsed
-        docs.append((rno, rdt, parsed))
-    return adjust_events_from_docs(docs, hosu, init_price), sorted(caps)
+        parsed = _cached_doc('', rno, parse_adjust_doc)
+        if parsed is not None:
+            docs.append((rno, rdt, parsed))
+    caps, cap_docs = set(), []
+    for it in cap_items:
+        nm = it.get('report_nm', '')
+        if not ADJ_CAPITAL_RE.search(nm) or '[첨부정정]' in nm:
+            continue
+        rdt = it.get('rcept_dt', '')
+        caps.add(f"{rdt[:4]}-{rdt[4:6]}-{rdt[6:]}" if len(rdt) == 8 else rdt)
+        if CAP_RATIO_TITLE_RE.search(re.sub(r'\s+', '', nm)):
+            rno = it.get('rcept_no', '')
+            cap_docs.append((rno, _cached_doc('cap1:', rno, lambda text, nm=nm: parse_capital_doc(text, nm) or {})))
+    return adjust_events_from_docs(docs, hosu, init_price), sorted(caps), dedupe_cap_events(cap_docs)
 
 
 # ============================================================
@@ -2431,6 +2580,7 @@ def get_mezzanine_data(isin, existing_row):
 
     exercise = parse_exercise_info(lookup) if API_STOCK_APPROVED else {
         'xrc_price': '', 'xrc_begin': '', 'xrc_end': '', 'xrc_stk_isin': '', 'xrc_stk_name': ''}
+    seibro_has_price = bool(exercise.get('xrc_price'))
     if not exercise.get('xrc_price') and _adj_n(_cell(existing_row or [], 8)):
         # SEIBRO가 행사가를 일시적으로 빈 값으로 주면 가액조정·플로어 계산의 기준이 사라져
         # 낮아진 플로어가 발행 당시 값으로 되돌아간다(대동기어 6CB) → 시트의 현재 행사가로 계산
@@ -2468,19 +2618,37 @@ def get_mezzanine_data(isin, existing_row):
     blind = ''      # 이번 실행에 가액조정 정보가 빠졌으면 그 이유 (→ 시트의 기존 값을 건드리지 않는다)
     if API_DART and issuer_corp_code and hosu and _is_date(issu_dt):
         try:
-            hist = fetch_adjust_history(issuer_corp_code, issu_dt, hosu, dart_data.get('init_price', ''))
+            # 자본변동(병합·분할·증자)은 교환사채면 교환대상 회사 것을 본다 (발행사 것을 보면 안 됨: MH머트리얼즈 1EB→한국선재)
+            cap_corp = ''
+            if bond_type == 'EB':
+                tcode = target_stock_code or _cell(existing_row or [], 22)
+                if not tcode:
+                    cap_corp = 'NONE'
+                elif tcode != issuer_stock_code:
+                    cap_corp = DART_CORP_DICT.get(tcode) or 'NONE'
+            hist = fetch_adjust_history(issuer_corp_code, issu_dt, hosu, dart_data.get('init_price', ''), cap_corp)
         except Exception as e:
             hist = None
             print(f"  ⚠ 가액조정 공시 조회 오류: {e}")
         if hist is not None:
-            events, caps = hist
+            events, caps, cap_events = hist
+            # SEIBRO(없으면 시트) 행사가를 공시로 계산한 값과 맞춰 본다: 자본변동 반영 전 값이면 공시 계산값으로
+            rec = reconcile_price(xrc_price, 'SEIBRO' if seibro_has_price else '시트', dart_data.get('init_price', ''),
+                                  issu_dt, events, cap_events, TODAY)
+            if rec:
+                print(f"  ⚖ {rec['note']}")
+                rec_note = rec['note']
+                xrc_price = rec['price']
+            else:
+                rec_note = ''
             S0, I0 = _adj_n(xrc_price), _adj_n(dart_data.get('init_price', ''))
             if not events and not caps and S0 and I0 and abs(S0 - I0) > I0 * 0.001:
                 # 행사가는 최초가에서 바뀌었는데(리픽싱·증자·병합 등) 그 근거 공시가 이번 목록에 없다
                 blind = f"행사가 {xrc_price}≠최초가 {dart_data.get('init_price')}인데 조정·자본변동 공시를 못 찾음"
             a = apply_adjustments(xrc_price, rfxg_floor, dart_data.get('rfxg_none', False), events, caps,
                                   TODAY, dart_data.get('init_price', ''), issu_dt)
-            adj.update(notes=a['notes'], checks=a['checks'], capital=a['capital'], n=len(events),
+            adj.update(notes=([rec_note] if rec_note else []) + a['notes'], checks=a['checks'], capital=a['capital'],
+                       n=len(events),
                        last_date=a.get('last_date', ''),
                        market_dates=[e['date'] for e in events if e.get('market') and e['date'] <= TODAY])
             if (a['price'], a['floor']) != (xrc_price, rfxg_floor) or events:
