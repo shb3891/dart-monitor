@@ -23,6 +23,7 @@ const SHEET_CAPITAL = '자본변동이력';
 const SHEET_MATCH = '주식코드매칭';
 const SHEET_ALIAS = '별칭사전';
 const SHEET_HEDGE = '주식·헤지현황';
+const SHEET_FUNDS = '펀드별보유';
 
 const EVENT_EMOJI = {
   '전환청구시작': '🟦',
@@ -413,7 +414,7 @@ async function handleSearch(query, chatId, messageId, env) {
     return;
   }
 
-  const [aliases, hedgeRows] = await Promise.all([loadAliases(env), loadHedge(env)]);
+  const [aliases, hedgeRows, fundRows] = await Promise.all([loadAliases(env), loadHedge(env), loadFunds(env)]);
   const matches = searchPortfolio(query, portfolio, aliases);
 
   if (!matches.length) {
@@ -457,7 +458,7 @@ async function handleSearch(query, chatId, messageId, env) {
         console.error('Price fetch error:', e);
       }
     }
-    const msg = formatStockDetail(stock, schedule, capital, { aliases, hedgeRows });
+    const msg = formatStockDetail(stock, schedule, capital, { aliases, hedgeRows, fundRows });
     await sendTelegram(env.TELEGRAM_BOT_TOKEN, chatId, msg, messageId);
   } else {
     await sendTelegram(env.TELEGRAM_BOT_TOKEN, chatId,
@@ -474,7 +475,7 @@ async function handleSearch(query, chatId, messageId, env) {
           console.error('Price fetch error:', e);
         }
       }
-      const msg = formatStockDetail(stock, schedule, capital, { aliases, hedgeRows });
+      const msg = formatStockDetail(stock, schedule, capital, { aliases, hedgeRows, fundRows });
       await sendTelegram(env.TELEGRAM_BOT_TOKEN, chatId, msg, messageId);
       await sleep(500);
     }
@@ -591,6 +592,19 @@ function formatStockDetail(stock, schedule, capitalActions, extras) {
     if (stock.acq) lines.push(`   • 취득가: ${stock.acq}억원`);
     if (stock.eval) lines.push(`   • 평가액: ${stock.eval}억원`);
     if (stock.return) lines.push(`   • 수익률: <b>${fmtPct(stock.return)}</b>`);
+    lines.push('');
+  }
+
+  // 펀드별 보유 ('펀드별보유' 탭, 펀드별 보유내역 파일 기준)
+  const isinU = String(stock.isin || '').toUpperCase();
+  const funds = (extras.fundRows || []).filter(f => f.isin === isinU || (f.dep && f.dep === isinU));
+  if (funds.length) {
+    const total = funds.reduce((a, f) => a + f.face, 0);
+    lines.push(`🏦 <b>펀드별 보유</b> (${funds[0].date} 기준 · 액면, ${funds.length}개 펀드 ${fmtEok(total)}억)`);
+    for (const f of funds.slice(0, 25)) {
+      lines.push(`   • ${escapeHtml(f.short || f.fund)}: <b>${fmtEok(f.face)}억</b>` + (f.ev ? ` (평가 ${fmtEok(f.ev)}억)` : ''));
+    }
+    if (funds.length > 25) lines.push(`   … 외 ${funds.length - 25}개 펀드`);
     lines.push('');
   }
 
@@ -782,6 +796,20 @@ async function loadHedge(env) {
     net: n(r[10]), ratio: r[11] || '', price: n(r[12]), holdEval: n(r[13]), shortEval: n(r[14]),
     shortAvg: n(r[15]), closed: r[16] || '', note: r[17] || '',
   }));
+}
+
+async function loadFunds(env) {
+  const raw = await loadOptionalRange(env, `'${SHEET_FUNDS}'!A1:J2000`);
+  const n = v => parseFloat(String(v || '').replace(/,/g, '')) || 0;
+  return raw.slice(1).filter(r => r && r[1] && r[5]).map(r => ({
+    date: r[0] || '', isin: String(r[1]).trim().toUpperCase(), dep: String(r[2] || '').trim().toUpperCase(),
+    name: r[3] || '', code: r[4] || '', fund: String(r[5]).trim(), short: String(r[6] || '').trim(),
+    face: n(r[7]), acq: n(r[8]), ev: n(r[9]),
+  }));
+}
+
+function fmtEok(v) {
+  return (Math.round(v * 100) / 100).toLocaleString('ko-KR', { maximumFractionDigits: 2 });
 }
 
 function fmtN(v) {

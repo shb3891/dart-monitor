@@ -652,6 +652,56 @@ def test_rights_report():
     print("  ✓ 권리현황 엑셀 (월말 발송·메모 탭·카드 값)")
 
 
+def test_fund_holdings():
+    """펀드별 보유내역 → '펀드별보유' 탭 (메자닌만, 펀드별 합산, 약칭, 로그에 종목명 없음)"""
+    assert U.fund_short_name('수성코스닥벤처D5') == '코벤 D5'
+    assert U.fund_short_name('수성국민성장코스닥벤처') == '국민성장코벤'
+    assert U.fund_short_name('수성메자닌코벤SN5') == '메자닌코벤 SN5'
+    assert U.fund_short_name('수성멀티메자닌H1') == '멀티메자닌 H1'
+    base = {'일자': '2026-12-13', '자산': '채권', '종류': '사모회사채', '발행일자': '', '상환일자': ''}
+    recs = [
+        dict(base, 펀드코드='S108M', 펀드명='수성코스닥벤처D5', 종목코드='KR6111111A11', 종목명='가나전자3CB',
+             수량=6e8, 취득가=6e8, 시가평가액=6.2e8, 예탁원종목코드='KR6111111A11'),
+        dict(base, 펀드코드='S108M', 펀드명='수성코스닥벤처D5', 종목코드='KR6111111A11', 종목명='가나전자3CB',
+             수량=4e8, 취득가=4e8, 시가평가액=4.1e8, 예탁원종목코드='KR6111111A11'),
+        dict(base, 펀드코드='S145M', 펀드명='수성국민성장코스닥벤처', 종목코드='KR6111111A11', 종목명='가나전자3CB',
+             수량=15e8, 취득가=15e8, 시가평가액=15.5e8, 예탁원종목코드='KR6111111A11'),
+        dict(base, 펀드코드='S108M', 펀드명='수성코스닥벤처D5', 종목코드='KR6222221B22', 종목명='라마바1EB',
+             수량=0, 취득가=0, 시가평가액=1e5, 예탁원종목코드=''),                       # 상환 후 남은 줄
+        dict(base, 자산='주식', 종류='등록주식', 펀드코드='S108M', 펀드명='수성코스닥벤처D5', 종목코드='A111110',
+             종목명='가나전자', 수량=100, 취득가=1e6, 시가평가액=1e6, 예탁원종목코드=''),
+        dict(base, 종류='공모회사채', 펀드코드='S137M', 펀드명='수성하이일드채권H1', 종목코드='KR6333331C33',
+             종목명='공모사채84', 수량=5e8, 취득가=5e8, 시가평가액=5e8, 예탁원종목코드=''),
+    ]
+    rows = U.build_fund_rows(pd.DataFrame(recs))
+    assert [(r[1], r[6], r[7]) for r in rows] == [('KR6111111A11', '국민성장코벤', 15.0), ('KR6111111A11', '코벤 D5', 10.0)], rows
+    assert rows[1][9] == 10.3 and rows[0][0] == '2026-12-13'
+
+    tmp = tempfile.mkdtemp()
+    os.makedirs(os.path.join(tmp, 'funds'))
+    pd.DataFrame(recs).to_excel(os.path.join(tmp, 'funds', '261212_펀드별보유내역.xlsx'), index=False)
+    pd.DataFrame(recs[:1]).to_excel(os.path.join(tmp, 'funds', '261213_펀드별보유내역.xlsx'), index=False)
+    saved = U.FUNDS_DIR
+    try:
+        U.FUNDS_DIR = os.path.join(tmp, 'funds')
+        sh = FakeSpreadsheet(FakeWorksheet('포트폴리오', [HEADER], rows=5, cols=30))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            U.update_fund_sheet(sh, os.path.join(tmp, '261213_보유내역.xlsx'))
+        v = sh.worksheet(U.SHEET_FUNDS).get_all_values()
+        assert v[0] == U.FUNDS_HEADER and len(v) == 2 and v[1][6] == '코벤 D5' and v[1][7] == '6.0', v   # 최신(261213) 파일
+        assert '가나전자' not in out.getvalue() and '다름' not in out.getvalue(), out.getvalue()
+        # 다시 실행하면 이전 줄이 남지 않는다
+        os.remove(os.path.join(tmp, 'funds', '261213_펀드별보유내역.xlsx'))
+        with contextlib.redirect_stdout(io.StringIO()):
+            U.update_fund_sheet(sh, os.path.join(tmp, '261213_보유내역.xlsx'))
+        v = sh.worksheet(U.SHEET_FUNDS).get_all_values()
+        assert len(v) == 3, v
+    finally:
+        U.FUNDS_DIR = saved
+    print("  ✓ 펀드별 보유내역 → 펀드별보유 탭")
+
+
 if __name__ == '__main__':
     test_helpers()
     test_main_full_flow()
@@ -660,4 +710,5 @@ if __name__ == '__main__':
     test_holdings_full_format()
     test_holdings_safety()
     test_rights_report()
+    test_fund_holdings()
     print("ALL OK")
