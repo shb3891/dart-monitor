@@ -496,6 +496,7 @@ def _yy_to_iso(s):
 # [리픽싱 일정 계산 유틸]
 # ============================================================
 def calculate_refix_schedule(issue_date_str, maturity_date_str, cycle_months):
+    """발행일 + 주기×k (만기 전까지). 매번 발행일 기준으로 더해 월말 밀림이 없다(1/31 → 2/28 → 3/31)."""
     if not (issue_date_str and maturity_date_str and cycle_months):
         return []
     try:
@@ -504,31 +505,109 @@ def calculate_refix_schedule(issue_date_str, maturity_date_str, cycle_months):
     except Exception:
         return []
     schedules = []
-    chasu = 1
-    current = issue_dt + relativedelta(months=cycle_months)
-    while current < maturity_dt:
-        schedules.append({'chasu': chasu, 'date': current.strftime('%Y-%m-%d')})
-        chasu += 1
-        current += relativedelta(months=cycle_months)
-        if chasu > 50:
+    for chasu in range(1, 51):
+        current = issue_dt + relativedelta(months=cycle_months * chasu)
+        if current >= maturity_dt:
             break
+        schedules.append({'chasu': chasu, 'date': current.strftime('%Y-%m-%d')})
     return schedules
 
 
-def parse_refix_cycle_from_dart(dart_text):
-    if not dart_text:
+# 시가하락 리픽싱 조항: '…와는 별도로 본 사채 발행 후 매 7개월이 경과한 날을 전환가액 조정일로 하고 …'
+#   형식이 공시마다 달라 조항 문장을 찾은 뒤 주기·첫 조정일·나열된 날짜·영업일 보정 여부를 따로 읽는다.
+#   '조정일' 문구가 있는 문장만 보므로 이자지급일('발행일로부터 매 3개월이 되는 날(이자지급일)') 같은 오탐이 없다.
+_RFX_D = r'(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일'
+_RFX_ANCHOR = re.compile(r'(?:전환|교환|행사)\s*가\s*(?:액|격)\s*(?:의\s*)?조정\s*일\s*로'
+                         r'|조정\s*일\s*로\s*(?:한다|하고|하며|정한다|정하고)'
+                         r'|개월\s*마다\s*(?:전환|교환|행사)\s*가\s*(?:액|격)\s*(?:을|를)?\s*조정')
+
+
+def parse_refix_rule(text):
+    """→ {'cycle': 개월, 'first': 'YYYY-MM-DD'|'', 'offset': 개월|None, 'listed': [날짜…], 'bizday': bool, 'snippet'}
+    또는 None(정기 리픽싱 조항 없음)"""
+    if not text:
         return None
-    patterns = [
-        r'매\s*(\d+)\s*개월[이가 ]{0,3}되는\s*날[을 ]{1,2}(?:전환|행사)?가(?:격|액)\s*조정',
-        r'본\s*사채\s*발행일\s*로?부터\s*매\s*(\d+)\s*개월',
-        r'발행일\s*로?부터\s*매\s*(\d+)\s*개월[이가 ]{0,3}되는\s*날',
-        r'(\d+)\s*개월\s*마다\s*(?:전환|행사)?가(?:격|액)\s*조정',
-    ]
-    for p in patterns:
-        m = re.search(p, dart_text[:50000])
-        if m:
-            return int(m.group(1))
+    for a in _RFX_ANCHOR.finditer(text[:80000]):
+        win = text[max(0, a.start() - 420): a.end() + 80]
+        head = win[: a.start() - max(0, a.start() - 420)]
+        # 조항 시작: '별도로/별개로' 뒤, 없으면 마지막 마침표·항목번호 뒤
+        cut = max(head.rfind('별도로'), head.rfind('별개로'))
+        if cut < 0:
+            cut = max(head.rfind('. '), head.rfind('다.'))
+        sent = win[cut + 1 if cut >= 0 else 0:]
+        if not re.search(r'개월|매월|1년|년이', sent):
+            continue
+        cyc = re.findall(r'매\s*(\d{1,2})\s*개월', sent)
+        cycle = int(cyc[-1]) if cyc else None
+        if cycle is None:
+            m = (re.search(r'(\d{1,2})\s*개월\s*(?:이|가)?\s*(?:경과한|되는|경과하는|해당하는)\s*날\s*(?:\([^)]{0,60}\))?\s*마다', sent)
+                 or re.search(r'(\d{1,2})\s*개월\s*마다', sent))
+            cycle = int(m.group(1)) if m else (1 if re.search(r'매\s*월', sent) else None)
+        if not cycle or not 1 <= cycle <= 12:
+            continue
+        # 첫 조정일 (명시 날짜), 발행 후 N개월/년 (매 없이)
+        fm = re.search(r'(?:되는|경과한|경과하는|해당하는|해당되는)\s*날\s*(?:인|\(|로부터)?\s*' + _RFX_D, sent)
+        first = f"{int(fm.group(1)):04d}-{int(fm.group(2)):02d}-{int(fm.group(3)):02d}" if fm else ''
+        om = re.search(r'발\s*행\s*(?:일\s*로?\s*부\s*터|\s*후|\s*이\s*후|일\s*이\s*후|일\s*후)\s*(?<!매)(\d{1,2})\s*(개월|년)\s*(?:이|가)?\s*'
+                       r'(?:되는|경과한|경과하는|해당하는)', sent)
+        offset = None
+        if om and not re.search(r'매\s*$', sent[:om.start(1)]):
+            offset = int(om.group(1)) * (12 if om.group(2) == '년' else 1)
+        # 괄호 안에 조정일을 모두 나열한 공시: '(2027년 4월 29일, 2027년 11월 29일, …)'
+        listed = []
+        lm = re.search(r'날\s*\(((?:[^()]|\([^()]*\)){0,400})\)', sent)
+        if lm:
+            ds = re.findall(_RFX_D, lm.group(1))
+            if len(ds) >= 2:
+                listed = [f"{int(y):04d}-{int(mo):02d}-{int(d):02d}" for y, mo, d in ds]
+        bizday = bool(re.search(r'영업일이\s*아닌\s*경우[^)]{0,20}(?:익\s*영업일|다음\s*영업일)', sent))
+        return {'cycle': cycle, 'first': first, 'offset': offset, 'listed': listed, 'bizday': bizday,
+                'snippet': sent.strip()[-220:]}
     return None
+
+
+def refix_schedule_from_rule(rule, issue_date_str, maturity_date_str, end_date_str=''):
+    """리픽싱 조항 → 조정일 목록 ['YYYY-MM-DD', …]. 전환청구 종료일(end)이 있으면 그날까지만."""
+    if not rule or not issue_date_str or not maturity_date_str:
+        return []
+    try:
+        issu = datetime.strptime(issue_date_str, '%Y-%m-%d')
+        last = datetime.strptime(maturity_date_str, '%Y-%m-%d') - timedelta(days=1)
+        if end_date_str and re.fullmatch(r'\d{4}-\d{2}-\d{2}', end_date_str):
+            last = min(last, datetime.strptime(end_date_str, '%Y-%m-%d'))
+    except Exception:
+        return []
+    cyc = rule['cycle']
+    if rule.get('listed'):
+        dates = [datetime.strptime(d, '%Y-%m-%d') for d in rule['listed']]
+    else:
+        # 첫 조정일: 명시 날짜 > 발행 후 N개월 > 발행 후 주기. 발행일 기준으로 더해 월말 밀림 방지.
+        first_m = rule.get('offset') or cyc
+        anchor, start_m = issu, first_m
+        if rule.get('first'):
+            f = datetime.strptime(rule['first'], '%Y-%m-%d')
+            m = (f.year - issu.year) * 12 + f.month - issu.month
+            if m > 0 and (issu + relativedelta(months=m)).date() == f.date():
+                start_m = m
+            elif m > 0 and abs((issu + relativedelta(months=m) - f).days) <= 4:
+                start_m = m              # 공시 날짜가 영업일로 미뤄 적힌 경우
+            else:
+                anchor, start_m = f, 0   # 발행일과 무관한 날짜 → 그 날짜 기준
+        dates = []
+        for k in range(0, 80):
+            d = anchor + relativedelta(months=start_m + cyc * k)
+            if d > last:
+                break
+            dates.append(d)
+    # 날짜는 공시 문구 그대로(명목일). 주말·공휴일이면 실제 조정 공시는 다음 영업일로 나오는 경우가 많다
+    #   (영업일 보정 문구가 있어도 명목일로 공시한 사례가 있어 일괄 보정하지 않는다).
+    return [d.strftime('%Y-%m-%d') for d in dates if d <= last]
+
+
+def parse_refix_cycle_from_dart(dart_text):
+    """(예전 호환) 리픽싱 주기(개월)만"""
+    rule = parse_refix_rule(dart_text)
+    return rule['cycle'] if rule else None
 
 
 # ============================================================
@@ -1139,7 +1218,7 @@ def _call_all(clean):
     emr = [re.compile(p) for p in end_markers]
     windows = []
     for pos in sorted(set(anchor_pos)):
-        seg = text[pos:pos + 3500]
+        seg = text[pos:pos + 9000]   # 월 단위 콜 표는 60차가 넘기도 한다 (예전 3500자에서 잘림)
         cut = len(seg)
         for rgx in emr:
             mm = rgx.search(seg, 30)
@@ -1378,14 +1457,23 @@ def _months_or_years(n, unit):
 _KO_DATE_RE = re.compile(r'(?<!\d)(\d{4})\s*(?:년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일|[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(\d{1,2})(?!\d))')
 
 
+_YY_DATE_RE = re.compile(r"[‘'’`]\s*(\d{2})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})(?!\d)")
+
+
 def _iso_dates(text):
-    """'2027년 01월 04일', '2027. 1. 4', '2027.01.04', '2027-1-4' → '2027-01-04' (월·일 범위가 맞을 때만)"""
+    """'2027년 01월 04일', '2027. 1. 4', '2027.01.04', '2027-1-4', "'27.01.04" → '2027-01-04' (월·일 범위가 맞을 때만)"""
     def rep(m):
         y, mo, d = m.group(1), m.group(2) or m.group(4), m.group(3) or m.group(5)
         if not (1 <= int(mo) <= 12 and 1 <= int(d) <= 31):
             return m.group(0)
         return f"{y}-{int(mo):02d}-{int(d):02d}"
-    return _KO_DATE_RE.sub(rep, text or '')
+
+    def rep_yy(m):
+        yy, mo, d = m.groups()
+        if not (1 <= int(mo) <= 12 and 1 <= int(d) <= 31):
+            return m.group(0)
+        return f"20{yy}-{int(mo):02d}-{int(d):02d}"
+    return _KO_DATE_RE.sub(rep, _YY_DATE_RE.sub(rep_yy, text or ''))
 
 
 def put_dates_from_narrative(clean):
@@ -1527,6 +1615,9 @@ def dart_parse_disclosure(correction_rcept_no, original_rcept_no, xrc_price='', 
     # 정정본·원본 중 숫자로 적힌 값을 우선 (정정본에 '-'로 바뀌고 근거만 문장으로 적힌 경우 원본 숫자 사용).
     # 어디에도 숫자가 없고 '-'만 있으면 리픽싱 없음 → 행사가액 (예전 방식).
     _floors = [_rfxg(t) for t in texts_primary]
+    if correction_text and _floors and _floors[0] == 'DASH' and not parse_refix_rule(correction_text):
+        # 정정본에서 최저조정가액이 '-'로 바뀌고 정기 리픽싱 조항도 없음 → 원본 숫자 대신 '리픽싱 없음'
+        _floors = ['DASH']
     result['rfxg_floor'] = (next((f for f in _floors if f and f != 'DASH'), '')
                             or (xrc_price if 'DASH' in _floors else ''))
     # 리픽싱 없음('-') → 플로어는 행사가액을 따라간다 (가액조정 반영 때 같이 움직이도록 표시)
@@ -1538,11 +1629,15 @@ def dart_parse_disclosure(correction_rcept_no, original_rcept_no, xrc_price='', 
     else:
         print("  ℹ 리픽싱플로어: 공시에서 못 찾음 (빈칸)")
 
-    for text in texts_primary:
-        cycle = parse_refix_cycle_from_dart(text)
-        if cycle:
-            result['refix_cycle_months'] = cycle
-            print(f"  ✅ 리픽싱 주기: 매 {cycle}개월")
+    for text in ([] if result['rfxg_none'] else texts_primary):
+        rule = parse_refix_rule(text)
+        if rule:
+            result['refix_cycle_months'] = rule['cycle']
+            result['refix_rule'] = rule
+            how = (f"조정일 {len(rule['listed'])}개 나열" if rule['listed'] else
+                   f"첫 조정일 {rule['first']}" if rule['first'] else
+                   f"발행 후 {rule['offset']}개월부터" if rule['offset'] else '발행일 기준')
+            print(f"  ✅ 리픽싱 주기: 매 {rule['cycle']}개월 ({how}{', 영업일 보정' if rule['bizday'] else ''})")
             break
 
     # 전환청구기간
@@ -2204,6 +2299,8 @@ def apply_manual_terms(res, man):
         res['issuer_corp_code'] = man['issuer_corp_code']
     for k in ('target_corp_name', 'target_stock_code', 'xrc_price', 'xrc_begin', 'xrc_end', 'coupon', 'ytm'):
         fill(k, man.get(k))
+    if man.get('no_refix'):
+        res['refix_rule'], res['refix_cycle_months'] = None, None
     if man.get('no_refix') and not _s(res.get('rfxg_floor')):
         res['rfxg_floor'] = res.get('xrc_price', '')
         used.append('rfxg_floor')
@@ -2346,7 +2443,8 @@ def get_mezzanine_data(isin, existing_row):
             a = apply_adjustments(xrc_price, rfxg_floor, dart_data.get('rfxg_none', False), events, caps,
                                   TODAY, dart_data.get('init_price', ''), issu_dt)
             adj.update(notes=a['notes'], checks=a['checks'], capital=a['capital'], n=len(events),
-                       last_date=a.get('last_date', ''))
+                       last_date=a.get('last_date', ''),
+                       market_dates=[e['date'] for e in events if e.get('market') and e['date'] <= TODAY])
             if (a['price'], a['floor']) != (xrc_price, rfxg_floor) or events:
                 print(f"  🔧 가액조정 공시 {len(events)}건 → 행사가 {xrc_price or '?'}→{a['price']}, "
                       f"플로어 {rfxg_floor or '?'}→{a['floor']}")
@@ -2401,12 +2499,14 @@ def get_mezzanine_data(isin, existing_row):
         'call_estimated': bool(dart_data.get('call_estimated')),
         # 권리현황 카드용
         'issue_amount': dart_data.get('issue_amount', ''), 'adj_last_date': adj.get('last_date', ''),
+        'adj_market_dates': adj.get('market_dates', []),
         'refix_pct': _refix_pct(dart_data.get('rfxg_floor'), dart_data.get('init_price'), dart_data.get('rfxg_none')),
         'rfxg_none': bool(dart_data.get('rfxg_none')),
         'put': final_put, 'call': final_call, 'ytc': dart_data.get('ytc', ''),
         'issuer_stock_code': issuer_stock_code, 'issuer_corp_code': issuer_corp_code,
         'target_corp_name': target_corp_name, 'target_stock_code': target_stock_code,
         'refix_cycle_months': dart_data.get('refix_cycle_months'),
+        'refix_rule': dart_data.get('refix_rule'),
         'put_schedule': dart_data.get('put_schedule', []),
         'call_schedule': dart_data.get('call_schedule', []),
         'put_estimated': dart_data.get('put_estimated') or '',
@@ -2435,10 +2535,9 @@ def build_schedule_rows(data, capital_actions=None):
         rows.append([isin, name, '전환청구종료', '', data['xrc_end'], '', '', '', capital_note])
     if data['xpir_dt'] and data['xpir_dt'] != '-':
         rows.append([isin, name, '만기', '', data['xpir_dt'], '', '', '', capital_note])
-    if data.get('refix_cycle_months') and data['issu_dt'] and data['xpir_dt']:
-        floor_str = f"{data['rfxg_floor']}" if data['rfxg_floor'] else ''
-        for refix in calculate_refix_schedule(data['issu_dt'], data['xpir_dt'], data['refix_cycle_months']):
-            rows.append([isin, name, '리픽싱', f"{refix['chasu']}차", refix['date'], '', '', floor_str, capital_note])
+    floor_str = f"{data['rfxg_floor']}" if data.get('rfxg_floor') else ''
+    for i, d in enumerate(refix_dates(data), start=1):
+        rows.append([isin, name, '리픽싱', f"{i}차", d, '', '', floor_str, capital_note])
     for put in data.get('put_schedule', []):
         rate_str = f"{put['rate']}%" if put.get('rate') else ''
         if put.get('estimated'):
@@ -2466,6 +2565,17 @@ def build_schedule_rows(data, capital_actions=None):
                      call.get('from_date', '') or '', call.get('to_date', '') or '',
                      call.get('pay_date', '') or '', rate_str, note])
     return rows
+
+
+def refix_dates(data):
+    """조회 결과(+시트 값)로 리픽싱 조정일 목록. 공시 조항 규칙이 있으면 그것으로, 없으면 주기만으로."""
+    issu, xpir = data.get('issu_dt') or '', data.get('xpir_dt') or ''
+    rule = data.get('refix_rule')
+    if rule:
+        return refix_schedule_from_rule(rule, issu, xpir, data.get('xrc_end') or '')
+    if data.get('refix_cycle_months'):
+        return [e['date'] for e in calculate_refix_schedule(issu, xpir, data['refix_cycle_months'])]
+    return []
 
 
 SCHEDULE_HEADERS = ['종목코드', '종목명', '이벤트유형', '차수', '시작일', '종료일', '지급일', '비율/금리', '비고']
@@ -2783,7 +2893,32 @@ def check_row(v, r, dup_count=1, kept=None):
         checks.append('CALL 비율은 있는데 기간 없음')
     if not v[12] and not v[13] and not v[14]:
         checks.append('PUT 정보 없음')
+    checks += refix_checks(v, r, price, floor)
     return errors, checks
+
+
+def refix_checks(v, r, price, floor):
+    """리픽싱 자동점검: ① 한도(플로어)는 있는데 조정일 조항을 못 읽음 ② 실제 시가 조정 공시 날짜가 계산한 조정일과 다름.
+    새 공시 형식이 나와도 Y열에 바로 드러나게 하는 안전장치."""
+    if r.get('_error') or r.get('doc_status') != 'verified' or str(v[3]).strip() not in ('CB', 'BW', 'EB'):
+        return []
+    out = []
+    dates = refix_dates({'issu_dt': v[4], 'xpir_dt': v[5], 'xrc_end': v[11] if _d(v[11]) else '',
+                         'refix_rule': r.get('refix_rule'), 'refix_cycle_months': r.get('refix_cycle_months')})
+    if (not dates and not r.get('refix_rule') and not r.get('rfxg_none')
+            and price and floor and floor < price * 0.995):
+        out.append('리픽싱 한도는 있는데 조정일 조항을 못 읽음 → 리픽싱 일정 없음(공시 확인)')
+
+    def near(d):
+        try:
+            x = datetime.strptime(d, '%Y-%m-%d')
+            return any(abs((x - datetime.strptime(s, '%Y-%m-%d')).days) <= 3 for s in dates)
+        except Exception:
+            return True
+    off = [d for d in (r.get('adj_market_dates') or []) if d >= (v[4] or '') and not near(d)]
+    if dates and off:
+        out.append(f"실제 시가조정일 {off[-1]}이 계산한 리픽싱 일정과 다름(공시 확인)")
+    return out
 
 
 def _row_changes(v, cur_row):
@@ -3202,16 +3337,13 @@ def _order_key(rec, i):
 
 
 def _next_refix_date(v, r, base):
-    """다음 리픽싱 예정일 (주기·플로어가 있고 아직 플로어 위일 때만)"""
-    cyc = r.get('refix_cycle_months')
+    """다음 리픽싱 예정일 (정기 리픽싱이 있고 아직 플로어 위일 때만)"""
     floor, price = _adj_n(v.get(9)), _adj_n(v.get(8))
-    if not cyc or r.get('rfxg_none') or not floor or not price or price <= floor:
+    if r.get('rfxg_none') or not floor or not price or price <= floor:
         return ''
-    end = v.get(11) if _is_date(v.get(11)) else (v.get(5) or '')
-    for e in calculate_refix_schedule(v.get(4) or '', v.get(5) or '', cyc):
-        if e['date'] > base and (not end or e['date'] <= end):
-            return e['date']
-    return ''
+    dates = refix_dates({'issu_dt': v.get(4), 'xpir_dt': v.get(5), 'xrc_end': v.get(11) if _is_date(v.get(11)) else '',
+                         'refix_rule': r.get('refix_rule'), 'refix_cycle_months': r.get('refix_cycle_months')})
+    return next((d for d in dates if d > base), '')
 
 
 async def maybe_send_rights_report(merged, results):

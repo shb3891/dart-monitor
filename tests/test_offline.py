@@ -736,6 +736,62 @@ def test_put_table_formats():
     print("  ✓ PUT 표 날짜 형식(한글 날짜·차수 없음)")
 
 
+def test_refix_rules():
+    """리픽싱 조항: 여러 문장 형식 → 주기·첫 조정일, 발행일 기준 계산(월말 밀림 없음), 이자지급일 오탐 없음"""
+    pre = '조정한다. 라. 위 가목 내지 다목과는 별도로 '
+    tail = ' 각 전환가액 조정일 전일을 기산일로 하여'
+    cases = [
+        # (조항, 발행일, 만기, 전환종료, 기대 앞 3개)
+        (pre + '본 사채 발행 후 매 7개월이 경과한 날을 전환가액 조정일로 하고,' + tail,
+         '2025-03-05', '2030-03-05', '2030-02-05', ['2025-10-05', '2026-05-05', '2026-12-05']),
+        (pre + '본 사채 발행 후 1년이 경과한 날(2025년 11월 29일) 및 이후 매 7개월이 되는 날(해당일이 영업일이 아닌 경우 그 익영업일)을 전환가액 조정일로 하고,' + tail,
+         '2024-11-29', '2029-11-29', '2029-10-29', ['2025-11-29', '2026-06-29', '2027-01-29']),
+        (pre + '본 사채 발행후 7개월이 경과한 날(해당일이 영업일이 아닌 경우 그 익영업일)마다 전환가액 조정일로 하고,' + tail,
+         '2026-08-13', '2031-08-13', '2031-07-13', ['2027-03-13', '2027-10-13', '2028-05-13']),
+        (pre + '"본 사채" 발행일로부터 7개월 18일이 경과한 날인 2027년 6월 30일을 최초 전환가격 조정일로 하고, 이후 최초 전환가격 조정일로부터 매 6개월이 되는 날을 전환가격 조정일로 한다.',
+         '2026-11-12', '2031-11-12', '2031-10-12', ['2027-06-30', '2027-12-30', '2028-06-30']),
+        (pre + '본 사채 발행 후 7개월이 되는 날인 2025년 02월 28일 및 이후 매 7개월이 되는 날을 전환가액 조정일로 하고,' + tail,
+         '2024-07-31', '2029-07-31', '2029-06-30', ['2025-02-28', '2025-09-30', '2026-04-30']),
+        (pre + '본건 사채 발행 후 매 7개월이 경과한 날(2027년 4월 29일, 2027년 11월 29일, 2028년 6월 29일)을 전환가액 조정일로 하고,' + tail,
+         '2026-09-29', '2029-09-29', '2029-08-29', ['2027-04-29', '2027-11-29', '2028-06-29']),
+    ]
+    for clause, issu, xpir, xe, want in cases:
+        rule = M.parse_refix_rule('전환가액 조정에 관한 사항 ' + clause)
+        got = M.refix_schedule_from_rule(rule, issu, xpir, xe)
+        assert got[:3] == want, (clause[:60], rule, got[:4])
+        assert all(d <= xe for d in got)
+    # 이자지급일 문구는 리픽싱이 아니다
+    assert M.parse_refix_rule('6. 이자지급방법 본 사채의 발행일로부터 매 3개월이 되는 날(이하 "이자지급일")에 지급') is None
+    # 예전 주기 계산도 월말 밀림 없이 (1/31 → 2/28 → 3/31)
+    assert [e['date'] for e in M.calculate_refix_schedule('2025-01-31', '2025-06-01', 1)] == \
+        ['2025-02-28', '2025-03-31', '2025-04-30', '2025-05-31']
+    # 2자리 연도 표 날짜
+    assert M._iso_dates("1차 '28.12.29 '29.01.29 '29.02.12") == '1차 2028-12-29 2029-01-29 2029-02-12'
+    # 정정본에서 최저조정가액이 '-'로 바뀌고 리픽싱 조항도 없으면 원본 숫자를 쓰지 않는다 (리픽싱 없음)
+    corr = '전환가액 (원/주) 3,397 시가하락에 따른 전환가액 조정 최저 조정가액 (원) - 최저 조정가액 근거 -'
+    orig = ('전환가액 (원/주) 3,397 ' + cases[0][0] + ' 시가하락에 따른 전환가액 조정 최저 조정가액 (원) 2,378')
+    docs = {'C': corr, 'O': orig}
+    saved = M._parse_document_text
+    try:
+        M._parse_document_text = lambda r: docs.get(r, '')
+        with contextlib.redirect_stdout(io.StringIO()):
+            r = M.dart_parse_disclosure('C', 'O', '3,397')
+        assert r['rfxg_none'] and r['rfxg_floor'] == '3,397' and not r.get('refix_rule'), r
+    finally:
+        M._parse_document_text = saved
+    # Y열 리픽싱 점검: 한도는 있는데 조항 못 읽음 / 실제 조정일이 일정과 다름
+    v = {3: 'CB', 4: '2025-03-05', 5: '2030-03-05', 8: '2,280', 9: '1,596', 11: '2030-02-05'}
+    base = {'doc_status': 'verified', 'rfxg_none': False}
+    assert any('조항을 못 읽음' in c for c in M.refix_checks(v, dict(base), 2280, 1596))
+    rule = M.parse_refix_rule('전환가액 조정에 관한 사항 ' + cases[0][0])
+    ok = dict(base, refix_rule=rule, adj_market_dates=['2026-05-05', '2026-12-07'])   # 12/5(토) → 12/7 공시
+    assert M.refix_checks(v, ok, 2280, 1596) == []
+    bad = dict(base, refix_rule=rule, adj_market_dates=['2026-08-20'])
+    assert any('2026-08-20' in c for c in M.refix_checks(v, bad, 2280, 1596))
+    assert M.refix_checks(v, dict(base, rfxg_none=True), 2280, 2280) == []
+    print("  ✓ 리픽싱 조항·일정 (형식 6종, 월말, 이자지급일 오탐, 정정으로 리픽싱 삭제, Y열 점검)")
+
+
 if __name__ == '__main__':
     test_helpers()
     test_main_full_flow()
@@ -746,4 +802,5 @@ if __name__ == '__main__':
     test_rights_report()
     test_fund_holdings()
     test_put_table_formats()
+    test_refix_rules()
     print("ALL OK")
