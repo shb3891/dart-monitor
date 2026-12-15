@@ -34,6 +34,35 @@ const EVENT_EMOJI = {
   '콜옵션': '🟣',
 };
 
+// 한국 시간 기준 오늘(UTC 자정 ms). Worker는 UTC로 돌아서 new Date()를 그대로 쓰면 아침 9시 전엔 하루 어긋남
+function kstTodayMs() {
+  const k = new Date(Date.now() + 9 * 60 * 60 * 1000);
+  return Date.UTC(k.getUTCFullYear(), k.getUTCMonth(), k.getUTCDate());
+}
+
+// 'YYYY-MM-DD' → 오늘과의 날짜 차이(일). 날짜가 아니면 null
+function dayDiff(dateStr, todayMs) {
+  const t = Date.parse(String(dateStr || '').trim());
+  return isNaN(t) ? null : Math.round((t - todayMs) / 86400000);
+}
+
+// 풋·콜 청구(통지)기간 상태: s=시작일까지, en=종료일까지 남은 날, ongoing=오늘이 기간 안
+function eventWindow(e, todayMs) {
+  const s = dayDiff(e.start_date, todayMs);
+  if (s === null) return null;
+  const hasWin = (e.event_type === '풋옵션' || e.event_type === '콜옵션')
+    && !!e.end_date && e.end_date > e.start_date;
+  const en = hasWin ? dayDiff(e.end_date, todayMs) : null;
+  return { s, en, hasWin, ongoing: hasWin && s <= 0 && en !== null && en >= 0 };
+}
+
+const dLabelOf = d => (d === 0 ? 'D-DAY' : `D-${d}`);
+// 진행 중인 기간의 꼬리표: 오늘 시작이면 같이 알려 줌
+const endLabelOf = (en, s) => `${s === 0 ? '오늘 시작, ' : ''}${en === 0 ? '오늘 마감' : `마감 D-${en}`}`;
+// 2026-11-26~2026-12-26 → 2026-11-26~12-26 (같은 해면 종료일 연도 생략)
+const rangeOf = e => (e.end_date && e.end_date.slice(0, 4) === e.start_date.slice(0, 4)
+  ? `${e.start_date}~${e.end_date.slice(5)}` : `${e.start_date}~${e.end_date}`);
+
 
 // ============================================================
 // [메인 핸들러]
@@ -289,8 +318,7 @@ async function handleUpcoming(chatId, messageId, env, days) {
     holdingsMap[p.isin] = p;
   });
 
-  const todayDt = new Date();
-  todayDt.setHours(0, 0, 0, 0);
+  const todayMs = kstTodayMs();
 
   const upcoming = [];
   for (const event of schedule) {
@@ -299,17 +327,16 @@ async function handleUpcoming(chatId, messageId, env, days) {
     const amt = parseFloat(String(holding.amount || '0').replace(/,/g, '')) || 0;
     if (amt <= 0) continue;
 
-    if (!event.start_date) continue;
-    const evDt = new Date(event.start_date);
-    if (isNaN(evDt)) continue;
-
-    const diff = Math.floor((evDt - todayDt) / (1000 * 60 * 60 * 24));
-    if (diff >= 0 && diff <= days) {
+    const w = eventWindow(event, todayMs);
+    if (!w) continue;
+    // 시작일이 기간 안이거나, 풋·콜 청구(통지)기간이 지금 진행 중이면 포함
+    if ((w.s >= 0 && w.s <= days) || w.ongoing) {
       // 종목의 발행 회차+종류 (예: "2CB", "1EB") — 포트폴리오에서 가져옴
       const hosuType = (holding.hosu && holding.bond_type)
         ? `${holding.hosu}${holding.bond_type}`
         : (holding.bond_type || '');
-      upcoming.push({ ...event, diff, amount: amt, hosuType });
+      upcoming.push({ ...event, diff: w.s, endDiff: w.en, hasWin: w.hasWin, ongoing: w.ongoing,
+                      amount: amt, hosuType });
     }
   }
 
@@ -327,21 +354,33 @@ async function handleUpcoming(chatId, messageId, env, days) {
     byType[e.event_type].push(e);
   });
 
-  const lines = [`📅 <b>${days}일 내 다가오는 이벤트</b> (${upcoming.length}건)\n`];
+  const nOngoing = upcoming.filter(e => e.ongoing).length;
+  const lines = [`📅 <b>${days}일 내 다가오는 이벤트</b> (${upcoming.length}건`
+    + `${nOngoing ? `, 진행중 ${nOngoing}건` : ''})\n`];
   const typeOrder = ['만기', '전환청구종료', '전환청구시작', '풋옵션', '콜옵션', '리픽싱'];
 
   for (const type of typeOrder) {
     const items = byType[type];
     if (!items) continue;
-    items.sort((a, b) => a.diff - b.diff);
+    // 진행 중인 기간 먼저(마감 가까운 순), 그다음 시작일 가까운 순
+    items.sort((a, b) => (a.ongoing === b.ongoing
+      ? (a.ongoing ? a.endDiff - b.endDiff : a.diff - b.diff)
+      : (a.ongoing ? -1 : 1)));
     const emoji = EVENT_EMOJI[type] || '📌';
-    lines.push(`\n${emoji} <b>${type}</b> (${items.length}건)`);
+    const nOn = items.filter(e => e.ongoing).length;
+    lines.push(`\n${emoji} <b>${type}</b> (${items.length}건${nOn ? `, 진행중 ${nOn}건` : ''})`);
     items.slice(0, 10).forEach(e => {
-      const dLabel = e.diff === 0 ? 'D-DAY' : `D-${e.diff}`;
       const chasuStr = e.chasu ? ` ${e.chasu}` : '';
       const nameFull = `${escapeHtml(e.name)}${e.hosuType || ''}`;
-      lines.push(`   • ${e.start_date} (${dLabel}): ${nameFull}${chasuStr}`);
-      lines.push(`     💰 ${e.amount.toFixed(0)}억`);
+      const payStr = e.pay_date && e.pay_date !== e.end_date ? ` · 지급 ${e.pay_date}` : '';
+      if (e.ongoing) {
+        lines.push(`   • ▶️ <b>진행중</b> ${rangeOf(e)} (${endLabelOf(e.endDiff, e.diff)}): ${nameFull}${chasuStr}`);
+      } else if (e.hasWin) {
+        lines.push(`   • ${rangeOf(e)} (${dLabelOf(e.diff)}): ${nameFull}${chasuStr}`);
+      } else {
+        lines.push(`   • ${e.start_date} (${dLabelOf(e.diff)}): ${nameFull}${chasuStr}`);
+      }
+      lines.push(`     💰 ${e.amount.toFixed(0)}억${e.hasWin ? payStr : ''}`);
     });
   }
 
@@ -643,32 +682,42 @@ function formatStockDetail(stock, schedule, capitalActions, extras) {
   }
 
   // 다가오는 이벤트 (90일 내)
-  const todayDt = new Date();
-  todayDt.setHours(0, 0, 0, 0);
+  const todayMs = kstTodayMs();
 
   const upcoming = [];
   const futurePC = [];
   for (const e of schedule) {
     if (e.isin !== stock.isin) continue;
-    if (!e.start_date) continue;
-    const evDt = new Date(e.start_date);
-    if (isNaN(evDt)) continue;
-    const diff = Math.floor((evDt - todayDt) / (1000 * 60 * 60 * 24));
-    if (diff >= 0 && diff <= 90) upcoming.push({ ...e, diff });
+    const w = eventWindow(e, todayMs);
+    if (!w) continue;
+    const diff = w.s;
+    if ((diff >= 0 && diff <= 90) || w.ongoing) {
+      upcoming.push({ ...e, diff, endDiff: w.en, hasWin: w.hasWin, ongoing: w.ongoing });
+    }
     if ((e.event_type === '풋옵션' || e.event_type === '콜옵션') && diff > 0) {
       futurePC.push({ ...e, diff });
     }
   }
 
   if (upcoming.length) {
-    upcoming.sort((a, b) => a.diff - b.diff);
+    // 진행 중인 기간 먼저, 그다음 날짜순
+    upcoming.sort((a, b) => (a.ongoing === b.ongoing
+      ? (a.ongoing ? a.endDiff - b.endDiff : a.diff - b.diff)
+      : (a.ongoing ? -1 : 1)));
     lines.push(`📅 <b>다가오는 이벤트 (90일 내)</b>`);
     upcoming.slice(0, 10).forEach(e => {
       const emoji = EVENT_EMOJI[e.event_type] || '📌';
       const chasuStr = e.chasu ? ` ${e.chasu}` : '';
-      const dLabel = e.diff === 0 ? 'D-DAY' : `D-${e.diff}`;
       const estStr = (e.note && e.note.includes('추정')) ? ' ⚠️추정' : '';
-      lines.push(`   ${emoji} ${e.event_type}${chasuStr}: ${e.start_date} (${dLabel})${estStr}`);
+      const payStr = e.hasWin && e.pay_date && e.pay_date !== e.end_date ? `, 지급 ${e.pay_date}` : '';
+      if (e.ongoing) {
+        lines.push(`   ${emoji} ${e.event_type}${chasuStr}: ▶️ <b>진행중</b> ${rangeOf(e)} `
+          + `(${endLabelOf(e.endDiff, e.diff)}${payStr})${estStr}`);
+      } else if (e.hasWin) {
+        lines.push(`   ${emoji} ${e.event_type}${chasuStr}: ${rangeOf(e)} (${dLabelOf(e.diff)}${payStr})${estStr}`);
+      } else {
+        lines.push(`   ${emoji} ${e.event_type}${chasuStr}: ${e.start_date} (${dLabelOf(e.diff)})${estStr}`);
+      }
     });
     lines.push('');
   }
