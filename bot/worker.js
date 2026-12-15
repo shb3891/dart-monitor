@@ -369,22 +369,23 @@ async function handleUpcoming(chatId, messageId, env, days) {
     const emoji = EVENT_EMOJI[type] || '📌';
     const nOn = items.filter(e => e.ongoing).length;
     lines.push(`\n${emoji} <b>${type}</b> (${items.length}건${nOn ? `, 진행중 ${nOn}건` : ''})`);
-    items.slice(0, 10).forEach(e => {
+    // 전부 보여 준다(예전엔 유형별 10건까지라 진행중이 많으면 시작 전 일정이 잘렸음). 길면 나눠 보냄
+    items.forEach(e => {
       const chasuStr = e.chasu ? ` ${e.chasu}` : '';
       const nameFull = `${escapeHtml(e.name)}${e.hosuType || ''}`;
-      const payStr = e.pay_date && e.pay_date !== e.end_date ? ` · 지급 ${e.pay_date}` : '';
+      const payStr = e.hasWin && e.pay_date && e.pay_date !== e.end_date ? ` · 지급 ${e.pay_date}` : '';
+      const tail = ` · ${e.amount.toFixed(0)}억${payStr}`;
       if (e.ongoing) {
-        lines.push(`   • ▶️ <b>진행중</b> ${rangeOf(e)} (${endLabelOf(e.endDiff, e.diff)}): ${nameFull}${chasuStr}`);
+        lines.push(`   • <b>진행중</b> ${rangeOf(e)} (${endLabelOf(e.endDiff, e.diff)}): ${nameFull}${chasuStr}${tail}`);
       } else if (e.hasWin) {
-        lines.push(`   • ${rangeOf(e)} (${dLabelOf(e.diff)}): ${nameFull}${chasuStr}`);
+        lines.push(`   • ${rangeOf(e)} (${dLabelOf(e.diff)}): ${nameFull}${chasuStr}${tail}`);
       } else {
-        lines.push(`   • ${e.start_date} (${dLabelOf(e.diff)}): ${nameFull}${chasuStr}`);
+        lines.push(`   • ${e.start_date} (${dLabelOf(e.diff)}): ${nameFull}${chasuStr}${tail}`);
       }
-      lines.push(`     💰 ${e.amount.toFixed(0)}억${e.hasWin ? payStr : ''}`);
     });
   }
 
-  await sendTelegram(env.TELEGRAM_BOT_TOKEN, chatId, lines.join('\n'), messageId);
+  await sendTelegramLines(env.TELEGRAM_BOT_TOKEN, chatId, lines, messageId);
 }
 
 
@@ -711,7 +712,7 @@ function formatStockDetail(stock, schedule, capitalActions, extras) {
       const estStr = (e.note && e.note.includes('추정')) ? ' ⚠️추정' : '';
       const payStr = e.hasWin && e.pay_date && e.pay_date !== e.end_date ? `, 지급 ${e.pay_date}` : '';
       if (e.ongoing) {
-        lines.push(`   ${emoji} ${e.event_type}${chasuStr}: ▶️ <b>진행중</b> ${rangeOf(e)} `
+        lines.push(`   ${emoji} ${e.event_type}${chasuStr}: <b>진행중</b> ${rangeOf(e)} `
           + `(${endLabelOf(e.endDiff, e.diff)}${payStr})${estStr}`);
       } else if (e.hasWin) {
         lines.push(`   ${emoji} ${e.event_type}${chasuStr}: ${rangeOf(e)} (${dLabelOf(e.diff)}${payStr})${estStr}`);
@@ -1185,6 +1186,40 @@ async function getGoogleAccessToken(env) {
 // ============================================================
 // [텔레그램 전송]
 // ============================================================
+// 텔레그램 한 메시지는 4,096자까지 → 줄 단위로 나눠 여러 통으로 보냄(태그가 줄을 넘지 않으니 줄 경계에서 자르면 안전).
+// 유형 머리줄('\n'으로 시작하는 줄)에서 끊는 걸 우선하고, 유형 중간에서 끊기면 다음 통에 '(계속)' 머리줄을 붙임.
+// 첫 통만 원래 메시지에 답장.
+async function sendTelegramLines(token, chatId, lines, replyTo, limit = 3900) {
+  const chunks = [];
+  let cur = [];
+  let header = '';
+  const size = arr => arr.join('\n').length;
+  for (const line of lines) {
+    if (cur.length && size(cur) + 1 + line.length > limit) {
+      let cut = -1;
+      for (let i = cur.length - 1; i > 0; i--) {
+        if (cur[i].startsWith('\n')) { cut = i; break; }
+      }
+      if (cut > 0 && size(cur.slice(0, cut)) >= limit / 2) {
+        chunks.push(cur.slice(0, cut).join('\n'));
+        cur = cur.slice(cut);
+      } else {
+        chunks.push(cur.join('\n'));
+        cur = header && !line.startsWith('\n') ? [`${header} (계속)`] : [];
+      }
+    }
+    if (line.startsWith('\n')) header = line;
+    cur.push(line);
+  }
+  if (cur.length) chunks.push(cur.join('\n'));
+  let ok = true;
+  for (let i = 0; i < chunks.length; i++) {
+    const text = chunks[i].replace(/^\n+/, '');
+    ok = (await sendTelegram(token, chatId, text, i === 0 ? replyTo : undefined)) && ok;
+  }
+  return ok;
+}
+
 async function sendTelegram(token, chatId, text, replyTo) {
   const body = {
     chat_id: chatId,
